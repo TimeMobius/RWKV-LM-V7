@@ -615,6 +615,49 @@ def test_render_prefix_and_full_requires_assistant(chat_template):
         _render_prefix_and_full({"messages": [{"role": "user", "content": "q"}]}, template=chat_template)
 
 
+@pytest.mark.parametrize("content", ["回答", "<think>思考</think>回答", "</think>回答"])
+@pytest.mark.parametrize("trailing_tool", [False, True])
+def test_render_rejects_user_after_final_assistant(chat_template, content, trailing_tool):
+    messages = [
+        {"role": "user", "content": "问题"},
+        {"role": "assistant", "content": content},
+        {"role": "user", "content": "后续问题"},
+    ]
+    if trailing_tool:
+        messages.append({"role": "tool", "content": "工具结果"})
+    with pytest.raises(ValueError, match="must end with an assistant message"):
+        _render_prefix_and_full({"messages": messages}, template=chat_template)
+
+
+@pytest.mark.parametrize("num_workers", [1, 2])
+def test_source_build_skips_user_after_assistant_and_keeps_valid_record(tokenizer, chat_template, num_workers):
+    bad_record = {"messages": [
+        {"role": "assistant", "content": "<think>思考</think>回答"},
+        {"role": "user", "content": "后续问题"},
+    ]}
+    good_record = {"messages": [{"role": "assistant", "content": "有效回答"}]}
+    sources = [
+        JsonlSourceLine(json.dumps(record, ensure_ascii=False), "test.jsonl", line)
+        for line, record in enumerate([bad_record, good_record], start=1)
+    ]
+    events = []
+    documents = list(build_documents_from_sources(
+        sources,
+        tokenizer=tokenizer,
+        template=chat_template,
+        vocab_path=str(VOCAB_PATH),
+        template_path=str(TEMPLATE_PATH),
+        num_workers=num_workers,
+        error_callback=events.append,
+    ))
+    assert len(documents) == 1
+    assert "有效回答" in masked_text(tokenizer, documents[0])
+    assert len(events) == 1
+    assert events[0]["skipped"] is True
+    assert events[0]["line_number"] == 1
+    assert "must end with an assistant message" in events[0]["error_message"]
+
+
 def test_eod_token_id_requires_single_token():
     class FakeTokenizer:
         def encode(self, text):

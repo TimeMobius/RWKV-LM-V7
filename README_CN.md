@@ -190,7 +190,7 @@ python make_data.py demo.jsonl 3 4096
 
 ### 将 SFT messages jsonl 转换为 binidx + loss mask
 
-SFT 数据处理使用 `data/make_sft_binidx.py`，输入是每行一个样本的 JSONL。每个样本至少需要包含 `messages`，可选包含 `tools`。`messages` 遵循常见的 chat 结构：`system`、`user`、`assistant`、`tool` 等角色按对话顺序排列；`assistant.tool_calls` 会在渲染前统一整理参数格式，字符串 JSON 会被解析成结构化参数，已有 XML 参数片段会原样保留。
+SFT 数据处理使用 `data/make_sft_binidx.py`，输入是每行一个样本的 JSONL。每个样本至少需要包含 `messages`，可选包含 `tools`。`messages` 遵循常见的 chat 结构：`system`、`user`、`assistant`、`tool` 等角色按对话顺序排列；`assistant.tool_calls` 会在渲染前统一整理参数格式，字符串 JSON 会被解析成结构化参数，已有 XML 参数片段会原样保留。渲染前会删除末尾连续的 `tool` 消息，裁剪后最后一条消息必须是 `assistant`，否则该样本会被跳过。中间的 `tool` 消息保留为上下文。
 
 示例命令：
 
@@ -272,7 +272,7 @@ python data/make_sft_binidx.py /mnt/data/Datas/SFT_RWKV7_13B/sharded_cleaned \
 
 如果内存足够，可以把 `--pack-shard-group-size` 试到 `16`、`32` 或 `64`。更大的 group 会让 best-fit 有更多样本可组合，也能让读取阶段并发更多 JSONL，但 group 内 tokenized 样本会暂存在内存中，过大可能撑爆内存。你之前的 `--pack-shard-group-size 1 --num-workers 32` 只有渲染/tokenize 阶段能用 32 个进程，读取阶段每次只有 1 个 JSONL，packing 也只能在单文件内优化；它最省内存，但通常不是最快。
 
-如果需要定位坏 JSON、模板渲染异常或 mask 边界异常，可以加 `--error-log PATH`。它默认不开启；开启后仍然是“遇错停止”，不会跳过坏样本，只会在停止前由主进程追加一条 JSONL 错误记录。日志只记录出错样本，不记录成功样本；每条错误包含 `source_path`、`line_number`、错误类型和错误消息、原始 `source_text`、解析后的完整 `record`，以及便于快速扫结构的 `record_summary`。多进程模式下 worker 不直接写日志，而是把准确的错误样本带回主进程统一写入，避免并发输出互相打架。
+如果需要定位坏 JSON、模板渲染异常或 mask 边界异常，可以加 `--error-log PATH`。它默认不开启；处理失败的样本会被跳过；开启后由主进程为每条出错样本追加一条 JSONL 错误记录。末尾 `tool` 被裁剪的样本还会写入信息事件；每条错误包含 `source_path`、`line_number`、错误类型和错误消息、原始 `source_text`、解析后的完整 `record`，以及便于快速扫结构的 `record_summary`。多进程模式下 worker 不直接写日志，而是把准确的错误样本带回主进程统一写入，避免并发输出互相打架。
 
 整体流程可以抽象为：
 

@@ -712,6 +712,8 @@ def _render_prefix_and_full(
     final_assistant = last_assistant_message(messages)
     if final_assistant is None:
         raise ValueError("SFT record must include at least one assistant message.")
+    if messages[-1].get("role") != "assistant":
+        raise ValueError("SFT record must end with an assistant message after trimming trailing tool messages.")
 
     final_content = visible_text(final_assistant.get("content"))
     has_existing_think = _assistant_has_existing_think(final_content)
@@ -1549,6 +1551,7 @@ def write_best_fit_decreasing_sharded_documents(
     if pack_cache_dir is not None:
         Path(pack_cache_dir).mkdir(parents=True, exist_ok=True)
     cache_config = {
+        "preprocessing_version": 2,
         "vocab": _file_signature(vocab_path),
         "template": _file_signature(template_path),
         "n_epoch": n_epoch,
