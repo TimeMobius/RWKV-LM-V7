@@ -197,9 +197,18 @@ def _compute_gradient_tensor_global_norm(gradients, shard_across_ranks=False):
         return None
 
     reduce_device = _grad_norm_reduce_device()
-    grad_norm_sq = torch.zeros((), device=reduce_device, dtype=torch.float64)
+    grad_norm_sq = torch.zeros((), device=reduce_device, dtype=torch.float32)
     for grad in gradients:
-        grad_norm_sq += grad.detach().to(device=reduce_device, dtype=torch.float64, non_blocking=True).pow(2).sum()
+        grad = grad.detach()
+        norm_dtype = torch.promote_types(grad.dtype, torch.float32)
+        if grad.device.type == "cpu" and grad.ndim == 1 and grad.numel() > 262_144:
+            # Limit FP32 summation error on large, flat ZeRO offload shards.
+            chunk_norms = [torch.linalg.vector_norm(chunk, dtype=norm_dtype) for chunk in grad.split(262_144)]
+            local_norm_sq = torch.stack(chunk_norms).square().sum()
+        else:
+            local_norm_sq = torch.linalg.vector_norm(grad, dtype=norm_dtype).square()
+        # Reduce offloaded gradients on the CPU and transfer only the scalar.
+        grad_norm_sq.add_(local_norm_sq.to(grad_norm_sq, non_blocking=True))
 
     if shard_across_ranks and torch.distributed.is_available() and torch.distributed.is_initialized():
         torch.distributed.all_reduce(grad_norm_sq, op=torch.distributed.ReduceOp.SUM)
