@@ -444,9 +444,9 @@ class train_callback(pl.Callback):
         grad_scale = rescale_sft_token_weighted_gradients(trainer, pl_module)
         if grad_scale is not None:
             trainer.my_sft_grad_scale = grad_scale
-        grad_norm = get_current_global_grad_norm(trainer, pl_module)
-        if grad_norm is not None:
-            trainer.my_grad_norm = grad_norm
+        # All ranks must agree on whether to enter the norm collective.
+        if self.args.wandb:
+            trainer.my_grad_norm = get_current_global_grad_norm(trainer, pl_module)
 
     def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
         args = self.args
@@ -551,17 +551,12 @@ class train_callback(pl.Callback):
                 if int(real_step) == int(args.magic_prime // args.real_bsz) - 1:
                     save_train_checkpoint(args, trainer, pl_module, f"{args.proj_dir}/rwkv-final.pth")
 
-            if args.save_every_n_steps > 0 and real_step > 0 and int(real_step) % args.save_every_n_steps == 0:
-                step_marker = ("every", int(real_step))
-                if step_marker not in self._saved_step_markers:
-                    save_train_checkpoint(args, trainer, pl_module, f"{args.proj_dir}/rwkv-step-{int(real_step)}.pth")
-                    self._saved_step_markers.add(step_marker)
-
-            if args.save_at_step > 0 and int(real_step) == int(args.save_at_step):
-                step_marker = ("exact", int(real_step))
-                if step_marker not in self._saved_step_markers:
-                    save_train_checkpoint(args, trainer, pl_module, f"{args.proj_dir}/rwkv-step-{int(real_step)}.pth")
-                    self._saved_step_markers.add(step_marker)
+            step = int(real_step)
+            periodic_save = args.save_every_n_steps > 0 and step > 0 and step % args.save_every_n_steps == 0
+            requested_save = args.save_at_step > 0 and step == args.save_at_step
+            if (periodic_save or requested_save) and step not in self._saved_step_markers:
+                save_train_checkpoint(args, trainer, pl_module, f"{args.proj_dir}/rwkv-step-{step}.pth")
+                self._saved_step_markers.add(step)
 
         if self.eval_loader is not None and args.sft_eval_every_n_steps > 0 and real_step > 0:
             if int(real_step) % int(args.sft_eval_every_n_steps) == 0:

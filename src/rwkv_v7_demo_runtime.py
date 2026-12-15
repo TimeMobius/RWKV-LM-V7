@@ -370,7 +370,9 @@ class RWKV(nn.Module):
         *,
         state: list[dict[str, object]] | None = None,
         return_state: bool = False,
+        last_token_only: bool = False,
     ) -> torch.Tensor | tuple[torch.Tensor, list[dict[str, object]]]:
+        """Return logits, optionally projecting only the last position in each sequence."""
         if idx.ndim != 2 or idx.shape[1] == 0:
             raise ValueError(f"idx must have shape [batch, non-empty steps], got {tuple(idx.shape)}")
         use_state = state is not None or return_state
@@ -380,7 +382,7 @@ class RWKV(nn.Module):
             for block in self.blocks:
                 x, v_first = block(x, v_first)
             x = self.ln_out(x)
-            return self.head(x)
+            return self.head(x[:, -1:, :] if last_token_only else x)
 
         if state is None:
             state = self.init_state(idx.shape[0], device=idx.device)
@@ -394,4 +396,4 @@ class RWKV(nn.Module):
             x, v_first, block_state = block(x, v_first, state=block_state, return_state=True)
             final_state.append(block_state)
         x = self.ln_out(x)
-        return self.head(x), final_state
+        return self.head(x[:, -1:, :] if last_token_only else x), final_state

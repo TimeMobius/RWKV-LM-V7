@@ -211,7 +211,7 @@ def generate(
             # each subsequent step. This avoids recomputing the entire history.
             state = model.init_state(batch_size=1, device=device)
             input_tensor = torch.tensor(prompt_tokens, dtype=torch.long, device=device).reshape(1, -1)
-            logits, state = model(input_tensor, state=state, return_state=True)
+            logits, state = model(input_tensor, state=state, return_state=True, last_token_only=True)
             logits = logits[0, -1]
             first_logits = logits.detach().cpu()
 
@@ -225,7 +225,7 @@ def generate(
         else:
             for _ in range(max(1, max_new_tokens)):
                 input_tensor = torch.tensor(tokens, dtype=torch.long, device=device).reshape(1, -1)
-                logits = model(input_tensor)[0, -1]
+                logits = model(input_tensor, last_token_only=True)[0, -1]
                 if first_logits is None:
                     first_logits = logits.detach().cpu()
 

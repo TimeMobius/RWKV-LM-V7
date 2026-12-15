@@ -1870,7 +1870,7 @@ def test_train_callback_before_optimizer_step_accepts_optimizer_idx(tmp_path, mo
             data_type="sft_binidx",
             strategy="",
             proj_dir=str(tmp_path),
-            wandb="",
+            wandb="grad-norm-test",
             my_timestamp="2026-06-11-15-30-00",
             run_name="grad-norm-hook-test",
         )
@@ -1889,7 +1889,7 @@ def test_train_callback_before_optimizer_step_skips_deepspeed_non_boundary(tmp_p
             data_type="sft_binidx",
             strategy="deepspeed_stage_3_offload",
             proj_dir=str(tmp_path),
-            wandb="",
+            wandb="grad-norm-test",
             my_timestamp="2026-07-09-21-20-00",
             run_name="grad-norm-boundary-test",
         )
@@ -1912,17 +1912,24 @@ def test_train_callback_before_optimizer_step_skips_deepspeed_non_boundary(tmp_p
     assert not hasattr(trainer, "my_sft_grad_scale")
 
 
-def test_train_callback_before_optimizer_step_logs_post_rescale_live_norm(tmp_path):
+@pytest.mark.parametrize("wandb", ["", "grad-norm-test"])
+def test_train_callback_before_optimizer_step_logs_post_rescale_live_norm(tmp_path, monkeypatch, wandb):
     callback = trainer_mod.train_callback(
         SimpleNamespace(
             data_type="sft_binidx",
             strategy="deepspeed_stage_3_offload",
             proj_dir=str(tmp_path),
-            wandb="",
+            wandb=wandb,
             my_timestamp="2026-07-09-22-20-00",
             run_name="grad-norm-live-value-test",
         )
     )
+
+    if not wandb:
+        def unexpected_norm(*args):
+            pytest.fail("Logging is disabled; no gradient norm should be computed.")
+
+        monkeypatch.setattr(trainer_mod, "get_current_global_grad_norm", unexpected_norm)
 
     grad_a = torch.tensor([6.0, 8.0], dtype=torch.float32)
     grad_b = torch.tensor([0.0, 12.0], dtype=torch.float32)
@@ -1940,6 +1947,7 @@ def test_train_callback_before_optimizer_step_logs_post_rescale_live_norm(tmp_pa
 
     trainer = SimpleNamespace(
         world_size=2,
+        is_global_zero=False,
         strategy=SimpleNamespace(
             model=SimpleNamespace(
                 is_gradient_accumulation_boundary=lambda: True,
@@ -1957,10 +1965,16 @@ def test_train_callback_before_optimizer_step_logs_post_rescale_live_norm(tmp_pa
     callback.on_before_optimizer_step(trainer, module, object(), 0)
 
     assert trainer.my_sft_grad_scale == pytest.approx(0.5)
-    assert trainer.my_grad_norm == pytest.approx((3.0 ** 2 + 4.0 ** 2 + 6.0 ** 2) ** 0.5)
+    torch.testing.assert_close(grad_a, torch.tensor([3.0, 4.0]))
+    torch.testing.assert_close(grad_b, torch.tensor([0.0, 6.0]))
+    if wandb:
+        assert trainer.my_grad_norm == pytest.approx((3.0 ** 2 + 4.0 ** 2 + 6.0 ** 2) ** 0.5)
+    else:
+        assert not hasattr(trainer, "my_grad_norm")
 
 
-def test_train_callback_runs_save_and_eval_on_same_step(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("period", "requested_step"), [(10, 0), (0, 10), (10, 10)])
+def test_train_callback_runs_save_and_eval_on_same_step(tmp_path, monkeypatch, period, requested_step):
     events = []
 
     def fake_save(args, trainer, pl_module, file_name):
@@ -1978,8 +1992,8 @@ def test_train_callback_runs_save_and_eval_on_same_step(tmp_path, monkeypatch):
             strategy="",
             proj_dir=str(tmp_path),
             magic_prime=0,
-            save_every_n_steps=10,
-            save_at_step=0,
+            save_every_n_steps=period,
+            save_at_step=requested_step,
             sft_eval_every_n_steps=10,
             ctx_len=16,
             real_bsz=1,

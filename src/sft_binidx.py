@@ -1464,14 +1464,22 @@ def _merge_binidx_pair_into_builders(
     token_dtype=np.uint16,
     mask_dtype=np.uint8,
 ) -> dict[str, int]:
+    stats = {"documents": 0, "tokens": 0, "trainable_tokens": 0}
+    mask_prefix = mask_prefix_path(prefix)
+    if Path(data_file_path(prefix)).stat().st_size == 0 and Path(data_file_path(mask_prefix)).stat().st_size == 0:
+        # A group can be entirely skipped or filtered. Its index files are valid,
+        # but NumPy cannot mmap the empty token and mask files.
+        if any(len(MMapIndexedDataset.Index(index_file_path(p))) for p in (prefix, mask_prefix)):
+            raise ValueError(f"Cached token or mask index is non-empty but data files are empty for {prefix}.")
+        return stats
+
     token_dataset = MMapIndexedDataset(prefix)
-    mask_dataset = MMapIndexedDataset(mask_prefix_path(prefix))
+    mask_dataset = MMapIndexedDataset(mask_prefix)
     if len(token_dataset) != len(mask_dataset):
         raise ValueError(f"Cached token and mask document count mismatch for {prefix}.")
     if not np.array_equal(token_dataset.sizes, mask_dataset.sizes):
         raise ValueError(f"Cached token and mask document sizes differ for {prefix}.")
 
-    stats = {"documents": 0, "tokens": 0, "trainable_tokens": 0}
     for index in range(len(token_dataset)):
         token_arr = np.asarray(token_dataset[index], dtype=token_dtype)
         mask_arr = np.asarray(mask_dataset[index], dtype=mask_dtype)

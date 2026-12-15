@@ -22,6 +22,7 @@ from scripts.run_converted_rwkv_demo import (  # noqa: E402
     build_model,
     build_tokenizer,
     infer_runtime_dtype,
+    safe_decode_sequence,
     torch_load_state_dict,
 )
 
@@ -96,7 +97,7 @@ class RawRWKVService:
         with self.lock, torch.inference_mode():
             state = self.model.init_state(batch_size=1, device=self.device)
             input_tensor = torch.tensor([prompt_tokens], dtype=torch.long, device=self.device)
-            logits, state = self.model(input_tensor, state=state, return_state=True)
+            logits, state = self.model(input_tensor, state=state, return_state=True, last_token_only=True)
             logits = logits[0, -1]
             generated_tokens: list[int] = []
             for step in range(max_new_tokens):
@@ -113,7 +114,7 @@ class RawRWKVService:
                 logits, state = self.model(input_tensor, state=state, return_state=True)
                 logits = logits[0, -1]
 
-        generated_text = self.tokenizer.decode(generated_tokens) if generated_tokens else ""
+        generated_text = safe_decode_sequence(self.tokenizer, generated_tokens) if generated_tokens else ""
         return {
             "text": generated_text,
             "full_text": prompt + generated_text,

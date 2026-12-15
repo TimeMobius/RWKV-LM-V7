@@ -1,5 +1,7 @@
 import importlib.util
 import sys
+import threading
+import types
 from argparse import Namespace
 from collections import OrderedDict
 from pathlib import Path
@@ -13,6 +15,8 @@ SPEC = importlib.util.spec_from_file_location("run_converted_rwkv_demo_script", 
 assert SPEC is not None and SPEC.loader is not None
 demo_script = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(demo_script)
+
+from scripts.rwkv_raw_server import RawRWKVService  # noqa: E402
 
 
 def test_infer_model_dims_from_state_dict():
@@ -204,6 +208,61 @@ class _TinyTokenizer:
         return b"".join(self.idx2token[token_id] for token_id in token_ids)
 
 
+@pytest.mark.parametrize("use_state_cache", [False, True])
+def test_runtime_last_token_only_matches_full_logits_and_state(tiny_cpu_runtime_model, use_state_cache):
+    model = tiny_cpu_runtime_model
+    tokens = torch.tensor([[1, 5, 7, 2, 8, 3], [3, 2, 6, 1, 5, 4]])
+    options = {"return_state": True} if use_state_cache else {}
+    with torch.no_grad():
+        full_result = model(tokens, **options)
+        head_input_shapes = []
+        hook = model.head.register_forward_pre_hook(lambda _module, args: head_input_shapes.append(args[0].shape))
+        try:
+            last_result = model(tokens, last_token_only=True, **options)
+        finally:
+            hook.remove()
+    assert head_input_shapes == [(2, 1, 64)]
+    if use_state_cache:
+        full_logits, full_state = full_result
+        last_logits, last_state = last_result
+        torch.testing.assert_close(last_state, full_state, rtol=0, atol=0)
+    else:
+        full_logits, last_logits = full_result, last_result
+    assert last_logits.shape == (2, 1, 32)
+    torch.testing.assert_close(last_logits, full_logits[:, -1:, :], rtol=1e-5, atol=1e-6)
+
+
+def test_raw_server_returns_text_when_generation_ends_with_incomplete_utf8(tmp_path):
+    # Leave a real vocabulary token containing only the leading byte of a UTF-8 character.
+    vocab_path = tmp_path / "vocab.txt"
+    vocab_path.write_text("1 'a' 1\n2 b'\\xc2' 1\n", encoding="utf-8")
+    tokenizer = demo_script.build_tokenizer(vocab_path)
+
+    def predict(_, *, state, return_state, last_token_only):
+        assert last_token_only
+        logits = torch.tensor([[[-1.0, -1.0, 1.0]]])
+        return logits, state
+
+    class FakeModel:
+        init_state = staticmethod(lambda **kwargs: [])
+        __call__ = staticmethod(predict)
+
+    service = types.SimpleNamespace(
+        tokenizer=tokenizer,
+        default_max_new_tokens=1,
+        lock=threading.Lock(),
+        model=FakeModel(),
+        device="cpu",
+        model_path="fake.pth",
+    )
+
+    result = RawRWKVService.generate(service, {"prompt": "a"})
+
+    assert result["text"] == "\ufffd"
+    assert result["full_text"] == "a\ufffd"
+    assert result["generated_tokens"] == 1
+
+
 def test_generate_uses_recurrent_cache_without_changing_greedy_output(tiny_cpu_runtime_model, capsys):
     base_model = tiny_cpu_runtime_model
     args = type("Args", (), {"n_embd": 64, "n_layer": 2, "vocab_size": 32, "head_size_a": 64})()
@@ -212,6 +271,8 @@ def test_generate_uses_recurrent_cache_without_changing_greedy_output(tiny_cpu_r
     tokenizer = _TinyTokenizer()
     prompt_tokens = [1, 5, 7, 2]
 
+    projected_lengths = []
+    hook = model.head.register_forward_pre_hook(lambda _module, args: projected_lengths.append(args[0].shape[1]))
     cached_result = demo_script.generate(
         model,
         tokenizer,
@@ -239,8 +300,10 @@ def test_generate_uses_recurrent_cache_without_changing_greedy_output(tiny_cpu_r
         topk=1,
         use_state_cache=False,
     )
+    hook.remove()
 
     assert cached_result == uncached_result
+    assert projected_lengths == [1] * 8
     assert cached_lengths == [4, 1, 1, 1]
     assert model.forward_lengths == [4, 5, 6, 7]
     assert "Top next-token candidates:" in capsys.readouterr().out

@@ -1314,6 +1314,49 @@ def test_build_binidx_dataset_best_fit_cache_reuses_completed_groups(tmp_path, m
     assert Path(mask_file_path(cached_prefix)).read_bytes() == Path(mask_file_path(first_prefix)).read_bytes()
 
 
+def test_best_fit_cache_handles_empty_groups_on_build_and_reuse(tmp_path, monkeypatch):
+    malformed = tmp_path / "bad.jsonl"
+    malformed.write_text("{bad json\n", encoding="utf-8")
+    long_sample = tmp_path / "long.jsonl"
+    record = {
+        "messages": [
+            {"role": "user", "content": "Hello"},
+            {"role": "assistant", "content": "Answer " * 400},
+        ],
+    }
+    long_sample.write_text(json.dumps(record) + "\n", encoding="utf-8")
+    options = dict(
+        vocab_path=str(VOCAB_PATH),
+        template_path=str(TEMPLATE_PATH),
+        n_epoch=1,
+        seed=0,
+        pack_length=256,
+        pack_strategy="best-fit-decreasing",
+        pack_shard_group_size=1,
+        shuffle=False,
+    )
+    inputs = [str(malformed), str(long_sample), str(THINK_SAMPLE_PATH)]
+    plain = str(tmp_path / "plain")
+    first = str(tmp_path / "first")
+    reused = str(tmp_path / "reused")
+    cache_dir = str(tmp_path / "cache")
+    plain_stats = build_binidx_dataset(inputs, output_prefix=plain, **options)
+    first_stats = build_binidx_dataset(inputs, output_prefix=first, pack_cache_dir=cache_dir, **options)
+
+    def fail_build(*args, **kwargs):
+        pytest.fail("All groups, including empty groups, should have a usable cache entry.")
+
+    monkeypatch.setattr(sft_binidx, "build_documents_from_sources", fail_build)
+    reused_stats = build_binidx_dataset(inputs, output_prefix=reused, pack_cache_dir=cache_dir, **options)
+
+    for key in ("documents", "tokens", "trainable_tokens", "source_lines", "source_documents"):
+        assert first_stats[key] == reused_stats[key] == plain_stats[key]
+    for stats in (plain_stats, first_stats, reused_stats):
+        assert stats["documents"] == stats["skipped_documents"] == stats["filtered_documents"] == 1
+    for suffix in (".bin", ".idx", ".mask.bin", ".mask.idx"):
+        assert Path(first + suffix).read_bytes() == Path(reused + suffix).read_bytes() == Path(plain + suffix).read_bytes()
+
+
 def test_collect_filtered_documents_drops_too_long_samples_after_tokenization():
     documents = [
         EncodedDocument(input_ids=[1, 2], loss_mask=[1, 1]),
