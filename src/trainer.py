@@ -139,9 +139,7 @@ def _get_strategy_model(trainer):
     return getattr(getattr(trainer, "strategy", None), "model", None)
 
 
-def _iter_deepspeed_gradient_tensors(trainer):
-    strategy_model = _get_strategy_model(trainer)
-    optimizer = getattr(strategy_model, "optimizer", None)
+def _iter_deepspeed_gradient_tensors(optimizer):
     if optimizer is None:
         return []
 
@@ -217,7 +215,8 @@ def _compute_gradient_tensor_global_norm(gradients, shard_across_ranks=False):
 
 
 def get_current_global_grad_norm(trainer, pl_module):
-    deepspeed_gradients = _iter_deepspeed_gradient_tensors(trainer)
+    optimizer = getattr(_get_strategy_model(trainer), "optimizer", None)
+    deepspeed_gradients = _iter_deepspeed_gradient_tensors(optimizer)
     if deepspeed_gradients:
         return _compute_gradient_tensor_global_norm(deepspeed_gradients, shard_across_ranks=True)
 
@@ -292,10 +291,18 @@ def rescale_sft_token_weighted_gradients(trainer, pl_module):
         world_size = int(getattr(trainer, "world_size", 1) or 1)
 
     scale = (micro_batches * world_size) / global_token_count_value
-    deepspeed_gradients = _iter_deepspeed_gradient_tensors(trainer)
+    optimizer = getattr(_get_strategy_model(trainer), "optimizer", None)
+    deepspeed_gradients = _iter_deepspeed_gradient_tensors(optimizer)
     if deepspeed_gradients:
         for grad in deepspeed_gradients:
             grad.mul_(scale)
+        if getattr(optimizer, "offload_optimizer", False) and not getattr(optimizer, "swap_optimizer", False):
+            # ZeRO-3 CPU offload clips using the norms cached during backward.
+            # Each L2 norm scales by the same positive factor as its gradient.
+            cached_norms = getattr(optimizer, "norm_for_param_grads", None)
+            if cached_norms:
+                for param_id, norm in cached_norms.items():
+                    cached_norms[param_id] = norm * scale
         return scale
 
     parameters = getattr(pl_module, "parameters", None)

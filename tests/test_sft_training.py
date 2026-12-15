@@ -580,9 +580,15 @@ def test_sft_token_weighted_gradient_rescaling_matches_large_batch():
     assert torch.allclose(accum_logits.grad, full_logits.grad, atol=1e-6)
 
 
-def test_sft_token_weighted_gradient_rescaling_uses_deepspeed_offload_gradients():
+@pytest.mark.parametrize(("global_token_count", "expected_scale"), [(16.0, 0.5), (8.0, 1.0), (4.0, 2.0)])
+def test_sft_token_weighted_gradient_rescaling_uses_deepspeed_offload_gradients(global_token_count, expected_scale):
     grad_a = torch.tensor([2.0, -4.0], dtype=torch.float32)
     grad_b = torch.tensor([6.0], dtype=torch.float32)
+    cached_norms = {
+        5: grad_a[:1].double().norm(),
+        8: grad_a[1:].double().norm(),
+        13: grad_b.double().norm(),
+    }
 
     class FlatGroup:
         def __init__(self, grad):
@@ -590,7 +596,7 @@ def test_sft_token_weighted_gradient_rescaling_uses_deepspeed_offload_gradients(
 
     class FakeModule:
         def __init__(self):
-            self._sft_grad_accum_global_tokens = torch.tensor(16.0)
+            self._sft_grad_accum_global_tokens = torch.tensor(global_token_count)
             self._sft_grad_accum_micro_batches = 4
             self.parameter = torch.nn.Parameter(torch.zeros(1))
 
@@ -608,6 +614,7 @@ def test_sft_token_weighted_gradient_rescaling_uses_deepspeed_offload_gradients(
                 optimizer=SimpleNamespace(
                     offload_optimizer=True,
                     fp32_partitioned_groups_flat=[FlatGroup(grad_a), FlatGroup(grad_b)],
+                    norm_for_param_grads=cached_norms,
                 )
             )
         ),
@@ -616,9 +623,11 @@ def test_sft_token_weighted_gradient_rescaling_uses_deepspeed_offload_gradients(
 
     scale = trainer_mod.rescale_sft_token_weighted_gradients(trainer, module)
 
-    assert scale == pytest.approx(0.5)
-    assert torch.equal(grad_a, torch.tensor([1.0, -2.0], dtype=torch.float32))
-    assert torch.equal(grad_b, torch.tensor([3.0], dtype=torch.float32))
+    assert scale == expected_scale
+    assert torch.equal(grad_a, torch.tensor([2.0, -4.0]) * expected_scale)
+    assert torch.equal(grad_b, torch.tensor([6.0]) * expected_scale)
+    shard_norms = {5: grad_a[:1].double().norm(), 8: grad_a[1:].double().norm(), 13: grad_b.double().norm()}
+    assert cached_norms == shard_norms
     assert module.parameter.grad is None
     assert module._sft_grad_accum_global_tokens is None
     assert module._sft_grad_accum_micro_batches == 0
