@@ -4,6 +4,7 @@
 
 import logging
 import os
+import sys
 import re
 
 from src.sft_split import compute_sft_tail_eval_count
@@ -630,10 +631,20 @@ if __name__ == "__main__":  # pragma: no cover
 
     _sp_world = int(os.environ.get("RWKV_SP_SIZE", "1") or 1)
     if _sp_world > 1:
-        from src import sp_ulysses
+        _sp_mode = os.environ.get("RWKV_SP_MODE", "ulysses").lower()
+        if _sp_mode == "fla":
+            _fla_path = os.environ.get("RWKV_FLA_PATH", "/mnt/data/Codes/fla-latest")
+            if os.path.isdir(_fla_path) and _fla_path not in sys.path:
+                sys.path.insert(0, _fla_path)
+            from src import sp_fla
 
-        sp_ulysses.install(model)
-        rank_zero_info(f"########## Sequence parallel (Ulysses) enabled: sp_world={_sp_world} ##########")
+            sp_fla.install(model)
+            rank_zero_info(f"########## Sequence parallel (FLA chunked + CP) enabled: sp_world={_sp_world} ##########")
+        else:
+            from src import sp_ulysses
+
+            sp_ulysses.install(model)
+            rank_zero_info(f"########## Sequence parallel (Ulysses) enabled: sp_world={_sp_world} ##########")
 
     if len(args.load_model) == 0 or args.train_stage == 1:  # shall we build the initial weights?
         init_weight_name = f"{args.proj_dir}/rwkv-init.pth"

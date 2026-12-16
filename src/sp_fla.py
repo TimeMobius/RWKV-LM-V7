@@ -1,0 +1,158 @@
+"""Sequence parallelism for RWKV-7 via FLA's chunked kernel + context parallel (CP).
+
+This is an alternative to the Ulysses path in :mod:`src.sp_ulysses`.
+
+* The recurrence itself is computed by `fla.ops.rwkv7.chunk_rwkv7`, whose chunked
+  formulation uses tensor cores (measured ~1.6x faster than the per-token CUDA
+  kernel in this repo at T=32768, H=64) and can run parallel over chunks.
+* With ``cp_context`` FLA splits the *sequence* across ranks and synchronises the
+  cross-rank recurrent states itself (measured 3.4x on 4 ranks at T=131072), so
+  unlike the Ulysses head split every rank keeps all heads and only owns
+  ``T / cp_world`` tokens.
+
+Numeric mapping to this repo's ``RWKV7_CLAMPW_CUDA`` (validated to ~1 bf16 ULP):
+
+    repo: RWKV7_CLAMPW_CUDA(r, w_raw, k_mod, v, -kk, kk * a)
+    fla : chunk_rwkv7(r, k_mod, v, a=-kk, b=kk * a, w=W_SCALE * sigmoid(w_raw))
+
+Note the repo kernel takes the *raw* w logits (it applies the soft clamp itself),
+while FLA wants the log decay.
+
+``fla`` is expected to be importable (a recent checkout of
+https://github.com/fla-org/flash-linear-attention on ``sys.path``); the version
+shipped in the training env is too old to have ``fla.ops.cp``.
+"""
+
+from __future__ import annotations
+
+import os
+import torch
+
+from .model import (
+    _CmixLayerV2Fn,
+    tmix_a_gate_bf16,
+    tmix_kk_pre_bf16_v5,
+    tmix_lnx_rkvres_xg_bf16_v1,
+    tmix_mix6_bf16_v5,
+    tmix_vres_gate_bf16_v1,
+)
+from .sp_ulysses import _shifted_mix6, boundary_prev
+
+W_SCALE = -0.6065306597  # -exp(-0.5), same constant as the CUDA kernel
+
+_CP_CONTEXT_CACHE: dict = {}
+
+
+def get_chunk_rwkv7():
+    import importlib
+
+    mod = importlib.import_module("fla.ops.rwkv7")
+    return mod.chunk_rwkv7
+
+
+def build_cp_context(total_tokens: int, group, device) -> object:
+    """One CP context per (total length, group); FLA only needs the boundaries."""
+
+    key = (int(total_tokens), id(group))
+    if key not in _CP_CONTEXT_CACHE:
+        from fla.ops.cp import build_cp_context as _build
+
+        cu = torch.tensor([0, int(total_tokens)], dtype=torch.long, device=device)
+        _CP_CONTEXT_CACHE[key] = _build(cu, group=group)
+    return _CP_CONTEXT_CACHE[key]
+
+
+def tmix_forward_fla(att, x, v_first, prev, cp_ctx):
+    """RWKV time mixer for this rank's token chunk, using FLA (+CP)."""
+
+    B, Tl, C = x.shape
+    H, N = att.n_head, att.head_size
+    if Tl % 64 != 0:
+        raise ValueError(f"local token count {Tl} must be a multiple of 64 for the FLA chunk kernel")
+
+    xr, xw, xk, xv, xa, xg = _shifted_mix6(att, x, prev)
+    r = att.receptance(xr)
+    w_raw = att.w0 + torch.tanh(xw @ att.w1) @ att.w2
+    k = att.key(xk)
+    v = att.value(xv)
+    if att.layer_id == 0:
+        v_first_out = v
+    else:
+        v12 = (xv @ att.v1) @ att.v2
+        v = tmix_vres_gate_bf16_v1(v, v_first, att.v0, v12)
+        v_first_out = v_first
+
+    a = tmix_a_gate_bf16(att.a0, (xa @ att.a1) @ att.a2)
+    g = torch.sigmoid(xg @ att.g1) @ att.g2
+    k, neg_kk, kka = tmix_kk_pre_bf16_v5(k, att.k_k.view(-1), a, att.k_a.view(-1))
+
+    log_w = (W_SCALE * torch.sigmoid(w_raw)).to(r.dtype)
+    shape = (B, Tl, H, N)
+    out, _ = get_chunk_rwkv7()(
+        r.view(shape),
+        k=k.view(shape),
+        v=v.view(shape),
+        a=neg_kk.view(shape),
+        b=kka.view(shape),
+        w=log_w.view(shape),
+        cp_context=cp_ctx,
+        output_final_state=False,
+    )
+    mixed = out.reshape(B, Tl, C)
+
+    mixed = tmix_lnx_rkvres_xg_bf16_v1(
+        mixed, r, k, v, att.r_k, att.ln_x.weight, att.ln_x.bias, g
+    )
+    return att.output(mixed), v_first_out
+
+
+def block_forward_fla(block, x, v_first, rank, world, total_tokens, cp_ctx):
+    if block.layer_id == 0:
+        x = block.ln0(x)
+
+    ln1x = block.ln1(x)
+    prev_att = boundary_prev(ln1x[:, -1:, :], rank, world, 0).to(ln1x.dtype)
+    x_attn, v_first = tmix_forward_fla(block.att, ln1x, v_first, prev_att, cp_ctx)
+    x = x + x_attn
+
+    ln2x = block.ln2(x)
+    prev_ffn = boundary_prev(ln2x[:, -1:, :], rank, world, 0).to(ln2x.dtype)
+    x_wide = torch.cat((prev_ffn, ln2x), dim=1)
+    ffn_out = _CmixLayerV2Fn.apply(x_wide, block.ffn.x_k.view(-1), block.ffn.key.weight, block.ffn.value.weight)
+    x = x + ffn_out[:, 1:]
+    return x, v_first
+
+
+def features_forward_fla(model, idx, rank, world, group, use_grad_cp=True):
+    """Model body for one token chunk with FLA chunked + CP time mixing."""
+
+    args = model.args
+    x = model.emb(idx)
+    v_first = torch.empty_like(x)
+    total_tokens = idx.shape[1] * world
+    cp_ctx = build_cp_context(total_tokens, group, x.device) if world > 1 else None
+
+    for block in model.blocks:
+        if use_grad_cp and args.grad_cp == 1 and model.training:
+            from torch.utils.checkpoint import checkpoint as _ckpt
+
+            def _run(xx, _block=block, _v_first=v_first):
+                return block_forward_fla(_block, xx, _v_first, rank, world, total_tokens, cp_ctx)
+
+            x, v_first = _ckpt(_run, x, use_reentrant=False)
+        else:
+            x, v_first = block_forward_fla(block, x, v_first, rank, world, total_tokens, cp_ctx)
+
+    return model.ln_out(x)
+
+
+def install(model) -> None:
+    """Bind the FLA/CP forward on the model (requires RWKV_JIT_ON=0 and fla)."""
+
+    from .sp_ulysses import resolve_sp_context
+
+    def _forward_features(idx):
+        rank, world, group, base = resolve_sp_context()
+        return features_forward_fla(model, idx, rank, world, group, use_grad_cp=True)
+
+    model._forward_features = _forward_features

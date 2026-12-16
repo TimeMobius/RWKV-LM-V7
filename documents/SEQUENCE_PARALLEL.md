@@ -226,3 +226,57 @@ H=8   grid= 8 blocks : 293.9 ms
 4. 工程易用性（可从 ms-swift 借鉴，已记录未实现）：`sp_size` 取 `gcd(n_head, world)`
    自动收敛、序列 pad 到 `sp*16` 的倍数以支持任意 ctx、用 `init_device_mesh` 统一
    `(dp, sp, ring)` 网格管理。
+
+## 11. FLA chunked kernel + Context Parallel（比 Ulysses 更快的路线）
+
+### 11.1 发现
+
+最新版 flash-linear-attention（`/mnt/data/Codes/fla-latest`，v0.6.1）里：
+
+* `fla/ops/rwkv7/chunk.py`：chunked 实现（tensor core matmul），支持 `cp_context`；
+* `fla/ops/cp/`：`build_cp_context(cu_seqlens, group)` + 跨 rank 状态扫描
+  （`chunk_delta_h`/`cp` 系列），即“chunk 并行 + 前缀扫描”的官方实现。
+
+注意：环境里装的 `fla 0.7`（`rwkv-fla`）**没有** `fla.ops.cp` 和新签名，所以要把
+clone 放到 `sys.path`（`RWKV_FLA_PATH`，默认 `/mnt/data/Codes/fla-latest`）。
+该版本要求 `transformers>=5.6` 才能导入 `fla.models`，本地 clone 里已把 `fla/__init__.py`
+的 models 导入改成可选（ops 不受影响）。
+
+### 11.2 数值映射（实测 ~1 个 bf16 ULP）
+
+```
+repo: RWKV7_CLAMPW_CUDA(r, w_raw, k_mod, v, -kk, kk*a)        # w 传的是原始 logits
+fla : chunk_rwkv7(r, k_mod, v, a=-kk, b=kk*a, w=W_SCALE*sigmoid(w_raw))  # w 传 log decay
+```
+
+注意仓库 kernel 内部才做 `exp(W_SCALE*sigmoid(w))`，所以传给 kernel 的是原始 logits；
+FLA 要的是 log decay。
+
+### 11.3 实测（8×H200, zero3_offload, micro_bsz=1, SP=8）
+
+| ctx | Ulysses（head 切分） | **FLA chunked + CP** | 加速 |
+|---|---|---|---|
+| 262144 | 93.38 s/步，77.6 GB | **64.69 s/步，75.7 GB** | 1.44× |
+| 786432 | 261.76 s/步，139.8 GB | **158.41 s/步，137.8 GB** | 1.65× |
+
+loss 与 Ulysses 一致（262144 第二次 step 都是 1.290）。单卡 kernel 对比（T=32768/H=64/
+fwd+bwd）：仓库 CUDA kernel 82 ms vs FLA chunked 51 ms（1.59×）；FLA CP 在 4 卡上
+T=131072 为 206→61 ms（3.38×）。
+
+### 11.4 用法
+
+```bash
+RWKV_SP_MODE=fla RWKV_FLA_PATH=/mnt/data/Codes/fla-latest \
+SP_SIZE=8 DP_SIZE=1 CTX_LEN=262144 ... bash run_13b_sft_profile.sh
+```
+
+`RWKV_SP_MODE` 默认 `ulysses`（纯本仓库 kernel）；`fla` 走 FLA chunked+CP。
+
+### 11.5 注意事项
+
+1. 需要 FLA 的 clone 在 `sys.path`；环境自带的 `fla 0.7` 不满足。
+2. Triton 3.3.1 能用，但 FLA 提示 Hopper 上推荐 >=3.9；首个 step 含 autotune，会慢 2×左右。
+3. 数值与仓库 kernel 差 ~1 bf16 ULP（不同归约顺序），loss 层面一致。
+4. FLA CP 要求 `B==1`、local 长度是 64 的倍数、`initial_state/output_final_state` 不可用（我们不需要）。
+5. 仍受 §10.2(b) 的约束：跨 chunk 的状态链是顺序的，所以 CP 的加速来自
+   “每 rank 只算 1/SP 的 chunk + tensor core 内核”，而不是把状态链并行化。

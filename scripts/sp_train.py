@@ -44,6 +44,10 @@ os.environ.setdefault("RWKV_KERNEL", "@rwkv3")
 os.environ.setdefault("RWKV_JIT_ON", "0")
 os.environ.setdefault("RWKV_HEAD_L2WRAP_CE_CHUNK", "0")
 os.environ.setdefault("TORCH_EXTENSIONS_DIR", os.path.join(REPO, ".torch_extensions"))
+# a recent flash-linear-attention checkout (needed for fla.ops.cp / the chunked rwkv7 kernel)
+_fla_path = os.environ.get("RWKV_FLA_PATH", "/mnt/data/Codes/fla-latest")
+if os.path.isdir(_fla_path):
+    sys.path.insert(0, _fla_path)
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
@@ -246,16 +250,23 @@ def run(args):
             loss = loss_norm
             loss.backward()
             out_state_buf = out_att_buf = out_ffn_buf = None
-        elif args.sp_mode == "ulysses":
-            # ---- Ulysses: every rank works on its own tokens at every layer --
-            from src import sp_ulysses
-
+        elif args.sp_mode in ("ulysses", "fla"):
+            # ---- every rank works on its own tokens at every layer ---------
             dist.all_reduce(global_count, op=dist.ReduceOp.SUM)
             token_scale = local_count / global_count.clamp_min(1.0)
 
-            hidden = sp_ulysses.features_forward_ulysses(
-                model, x, rank, sp_world, dist.group.WORLD, use_grad_cp=args.grad_cp
-            )
+            if args.sp_mode == "fla":
+                from src import sp_fla
+
+                hidden = sp_fla.features_forward_fla(
+                    model, x, rank, sp_world, dist.group.WORLD, use_grad_cp=args.grad_cp
+                )
+            else:
+                from src import sp_ulysses
+
+                hidden = sp_ulysses.features_forward_ulysses(
+                    model, x, rank, sp_world, dist.group.WORLD, use_grad_cp=args.grad_cp
+                )
             if float(local_count) > 0:
                 loss_norm = head_masked_cross_entropy_cuda(hidden, model.head.weight, y, m, args.fused_ce_chunk)
                 loss = loss_norm * token_scale
@@ -376,7 +387,7 @@ def run(args):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--sp", type=int, default=1, help="sequence-parallel ranks (== world size)")
-    p.add_argument("--sp-mode", choices=["chain", "ulysses"], default="chain",
+    p.add_argument("--sp-mode", choices=["chain", "ulysses", "fla"], default="chain",
                    help="chain = sequential chunk handoff (state passing); ulysses = parallel head-split")
     p.add_argument("--data-file", required=True, help="binidx prefix (expects .bin/.idx/.mask.*)")
     p.add_argument("--doc", type=int, default=0)
