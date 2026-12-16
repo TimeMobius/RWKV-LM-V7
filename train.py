@@ -359,10 +359,27 @@ if __name__ == "__main__":  # pragma: no cover
     parser.add_argument("--magic_prime", default=0, type=int)
     parser.add_argument("--my_testing", default='x070', type=str)
     parser.add_argument("--kernel", default="", type=str)
+    parser.add_argument("--sp_size", default=int(os.environ.get("RWKV_SP_SIZE", "1")), type=int,
+                        help="sequence-parallel ranks (Ulysses); world_size must be divisible by it. "
+                             "The remaining world_size/sp_size ranks form the data-parallel group.")
+    parser.add_argument("--dp_size", default=0, type=int,
+                        help="optional explicit data-parallel size; validated against sp_size*world at runtime")
     parser.add_argument("--my_exit_tokens", default=0, type=int)
 
     parser = Trainer.add_argparse_args(parser)
     args = parser.parse_args()
+
+    # Sequence/data parallelism grid: world_size = sp_size * dp_size.  The model
+    # and the dataset both read RWKV_SP_SIZE, so publish it before anything is
+    # built and validate the factorization as soon as the world size is known.
+    if args.sp_size < 1:
+        raise SystemExit(f"--sp_size must be >= 1, got {args.sp_size}")
+    os.environ["RWKV_SP_SIZE"] = str(args.sp_size)
+    os.environ["RWKV_DP_SIZE"] = str(args.dp_size)
+    if args.sp_size > 1 and int(os.environ.get("RWKV_JIT_ON", "1")) == 1:
+        # the sequence-parallel path is plain Python (it bypasses the scripted
+        # block forwards), so JIT tracing would only get in the way
+        os.environ["RWKV_JIT_ON"] = "0"
 
     def _should_auto_torchrun(parsed_args) -> bool:
         if "deepspeed" not in str(parsed_args.strategy):
@@ -556,6 +573,8 @@ if __name__ == "__main__":  # pragma: no cover
     os.environ["RWKV_JIT_ON"] = "1"
     if "deepspeed_stage_3" in args.strategy:
         os.environ["RWKV_JIT_ON"] = "0" # somehow incompatible
+    if int(getattr(args, "sp_size", 1) or 1) > 1:
+        os.environ["RWKV_JIT_ON"] = "0" # the SP path is plain Python
 
     torch.backends.cudnn.benchmark = True
     torch.backends.cudnn.enabled = True
@@ -608,6 +627,13 @@ if __name__ == "__main__":  # pragma: no cover
 
     from src.model import RWKV
     model = RWKV(args)
+
+    _sp_world = int(os.environ.get("RWKV_SP_SIZE", "1") or 1)
+    if _sp_world > 1:
+        from src import sp_ulysses
+
+        sp_ulysses.install(model)
+        rank_zero_info(f"########## Sequence parallel (Ulysses) enabled: sp_world={_sp_world} ##########")
 
     if len(args.load_model) == 0 or args.train_stage == 1:  # shall we build the initial weights?
         init_weight_name = f"{args.proj_dir}/rwkv-init.pth"

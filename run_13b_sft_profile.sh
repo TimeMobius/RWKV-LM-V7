@@ -55,6 +55,9 @@ GPU_MONITOR_INTERVAL="${GPU_MONITOR_INTERVAL:-2}"
 CPU_MONITOR="${CPU_MONITOR:-1}"
 CPU_MONITOR_INTERVAL="${CPU_MONITOR_INTERVAL:-2}"
 
+SP_SIZE="${SP_SIZE:-1}"          # 1 = plain data parallel; world_size must divide by it
+DP_SIZE="${DP_SIZE:-0}"          # 0 = derive as world_size / sp_size
+
 N_NODE="${N_NODE:-1}"
 GPU_PER_NODE="${GPU_PER_NODE:-8}"
 MICRO_BSZ="${MICRO_BSZ:-1}"
@@ -163,7 +166,7 @@ TRAIN_ARGS=(
   --data_file "$DATA_FILE"
   --sft_masked_ce_chunk "$SFT_MASKED_CE_CHUNK"
   --sft_masked_fused_ce_chunk "$SFT_MASKED_FUSED_CE_CHUNK"
-  --num_nodes "$N_NODE"
+  --num_nodes "$N_NODE" --sp_size "$SP_SIZE" --dp_size "$DP_SIZE"
   --micro_bsz "$MICRO_BSZ"
   --accumulate_grad_batches "$ACCUMULATE_GRAD_BATCHES"
   --n_layer "$N_LAYER"

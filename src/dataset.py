@@ -175,7 +175,13 @@ class MyDataset(Dataset):
         if getattr(self, "data_type", getattr(args, "data_type", "binidx")) == "sft_binidx":
             step_offset *= self.accumulate_grad_batches
         logical_idx = idx + step_offset * args.micro_bsz
-        epoch_sample_index = (logical_idx * world_size) + rank
+        # With sequence parallelism the ranks of one SP group must read the *same*
+        # document and take different token slices, so the data-parallel rank
+        # count is world_size / sp_world.
+        sp_world = int(os.environ.get("RWKV_SP_SIZE", "1") or 1)
+        dp_world = max(1, world_size // sp_world)
+        dp_rank = rank // sp_world if sp_world > 1 else rank
+        epoch_sample_index = (logical_idx * dp_world) + dp_rank
         sample_index = epoch * self.samples_per_epoch + epoch_sample_index
 
         data_type = getattr(self, "data_type", getattr(args, "data_type", "binidx"))
@@ -201,6 +207,13 @@ class MyDataset(Dataset):
             x = torch.tensor(token_ids[:-1], dtype=torch.long)
             y = torch.tensor(token_ids[1:], dtype=torch.long)
             target_mask = torch.tensor(loss_mask[1:], dtype=torch.float32)
+            if sp_world > 1:
+                chunk = args.ctx_len // sp_world
+                start = (rank % sp_world) * chunk
+                stop = start + chunk
+                x = x[start:stop]
+                y = y[start:stop]
+                target_mask = target_mask[start:stop]
             return x, y, target_mask
 
         ctx_len = args.ctx_len
