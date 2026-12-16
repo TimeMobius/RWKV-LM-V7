@@ -79,6 +79,9 @@ from src.sft_binidx import (
 
 VOCAB_PATH = ROOT / "rwkv_vocab_v20260603.txt"
 TEMPLATE_PATH = ROOT / "data" / "SFT" / "sample" / "chat_template.jinja"
+GATEWAY_COMPAT_TEMPLATE_PATH = (
+    ROOT / "data" / "SFT" / "sample" / "chat_template_gateway_compat.jinja"
+)
 TOOLS_JSONL = ROOT / "data" / "SFT" / "tools.jsonl"
 MY_SAMPLE_PATH = ROOT / "data" / "SFT" / "sample" / "my_sample.jsonl"
 MY_SAMPLE_OUTPUT = ROOT / "data" / "SFT" / "sample" / "my_sample_outs.txt"
@@ -308,6 +311,28 @@ def test_normalize_record_converts_json_tool_call_arguments():
     assert record["messages"][0]["tool_calls"][0]["function"]["arguments"] == '{"city":"上海"}'
 
 
+def test_normalize_record_maps_gateway_reasoning_only_when_enabled():
+    record = {
+        "messages": [
+            {"role": "assistant", "reasoning": "先推理", "content": "回答"},
+            {
+                "role": "assistant",
+                "reasoning": "备用思考",
+                "reasoning_content": "接口思考",
+                "content": "回答",
+            },
+        ]
+    }
+
+    legacy = normalize_record(record)
+    assert legacy["messages"] == record["messages"]
+
+    compatible = normalize_record(record, include_gateway_reasoning=True)
+    assert compatible["messages"][0]["reasoning_content"] == "先推理"
+    assert compatible["messages"][1]["reasoning_content"] == "备用思考"
+    assert "reasoning_content" not in record["messages"][0]
+
+
 def test_render_tool_schema_and_calls_match_expected_xml_shape():
     tools = [
         {
@@ -402,6 +427,18 @@ def test_helper_functions_for_think_detection_and_message_slicing():
     normalized = _messages_with_normalized_final_assistant(messages)
     assert normalized[-1]["content"] == NO_THINKING_PREFIX + "final"
 
+    reasoning_message = {
+        "role": "assistant",
+        "reasoning": "reasoning field",
+        "content": "final answer",
+    }
+    legacy_reasoning = _messages_with_normalized_final_assistant([reasoning_message])
+    assert legacy_reasoning[0]["content"] == NO_THINKING_PREFIX + "final answer"
+    compat_reasoning = _messages_with_normalized_final_assistant(
+        [reasoning_message], include_external_reasoning=True
+    )
+    assert compat_reasoning[0] == reasoning_message
+
     keep_existing = _messages_with_normalized_final_assistant(
         [{"role": "assistant", "content": "<think>\nfoo\n</think>\nbar"}]
     )
@@ -475,7 +512,10 @@ def test_build_template_segments_covers_tools_dates_and_tool_result_branch():
                 "tool_calls": [{"function": {"name": "demo", "arguments": {"x": 1}}}],
             },
         ],
-        tools=[{"function": {"name": "demo", "parameters": {"type": "object"}}}],
+        tools=[
+            {"function": {"name": "demo", "parameters": {"type": "object"}}},
+            {"type": "web_search", "external_web_access": True},
+        ],
         current_date="2026-06-04",
         current_location="Beijing, China",
     )
@@ -483,6 +523,8 @@ def test_build_template_segments_covers_tools_dates_and_tool_result_branch():
     assert "Current date: 2026-06-04" in rendered
     assert "Current location: Beijing, China" in rendered
     assert "<tools>" in rendered
+    assert '"type": "web_search"' in rendered
+    assert '"external_web_access": true' in rendered
     assert "<response name=\"demo\">" in rendered
     assert "calls\n<tool_call>" in rendered
 
@@ -576,6 +618,99 @@ def test_render_prefix_and_full_existing_think_sample(chat_template, think_sampl
     prefix_text, full_text = _render_prefix_and_full(think_sample_record, template=chat_template)
     assert prefix_text.endswith(f"{IM_START_TOKEN}Assistant: ")
     assert full_text == read_text_auto(THINK_SAMPLE_OUTPUT)
+    assert full_text.startswith(prefix_text)
+
+
+def test_render_prefix_and_full_supports_reasoning_field():
+    record = {
+        "messages": [
+            {"role": "user", "content": "q"},
+            {
+                "role": "assistant",
+                "reasoning": "先检查报错日志。",
+                "content": "问题出在配置文件。",
+            },
+        ]
+    }
+    reasoning_template = load_chat_template(str(GATEWAY_COMPAT_TEMPLATE_PATH))
+    prefix_text, full_text = _render_prefix_and_full(record, template=reasoning_template)
+
+    assert prefix_text.endswith(f"{IM_START_TOKEN}Assistant: ")
+    assert "<think>\n先检查报错日志。\n</think>\n\n问题出在配置文件。" in full_text
+    assert full_text.startswith(prefix_text)
+
+
+def test_gateway_template_prefers_reasoning_and_keeps_tool_call_after_thinking(tokenizer):
+    record = {
+        "messages": [
+            {"role": "user", "content": "run this"},
+            {
+                "role": "assistant",
+                "reasoning": "preferred reasoning",
+                "reasoning_content": "fallback reasoning",
+                "content": None,
+                "tool_calls": [
+                    {"function": {"name": "run", "arguments": {"cmd": "check"}}}
+                ],
+            },
+        ]
+    }
+    gateway_template = load_chat_template(str(GATEWAY_COMPAT_TEMPLATE_PATH))
+    prefix_text, full_text = _render_prefix_and_full(record, template=gateway_template)
+
+    assert "preferred reasoning" in full_text
+    assert "fallback reasoning" not in full_text
+    assert full_text.index("</think>") < full_text.index("<tool_call>")
+    assert "</think>\n\nNone" not in full_text
+    assert full_text.startswith(prefix_text)
+
+    document = build_document_from_record(record, tokenizer=tokenizer, template=gateway_template)
+    target = masked_text(tokenizer, document)
+    assert "preferred reasoning" in target
+    assert "fallback reasoning" not in target
+    assert "None" not in target
+
+
+def test_legacy_template_does_not_enable_gateway_reasoning_compatibility():
+    record = {
+        "messages": [
+            {"role": "user", "content": "q"},
+            {
+                "role": "assistant",
+                "reasoning": "legacy should not render this field",
+                "content": "answer",
+            },
+        ]
+    }
+    legacy_template = load_chat_template(str(TEMPLATE_PATH))
+    prefix_text, full_text = _render_prefix_and_full(record, template=legacy_template)
+
+    assert prefix_text.endswith(f"{IM_START_TOKEN}Assistant: {NO_THINKING_PREFIX}")
+    assert "legacy should not render this field" not in full_text
+    assert full_text.startswith(prefix_text)
+
+
+def test_render_prefix_and_full_preserves_intermediate_system_message():
+    record = {
+        "messages": [
+            {"role": "user", "content": "q1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "system", "content": "中途追加的系统指令"},
+            {"role": "user", "content": "q2"},
+            {"role": "system", "content": "第二条中途系统指令"},
+            {"role": "assistant", "content": "a2"},
+        ]
+    }
+    reasoning_template = load_chat_template(str(GATEWAY_COMPAT_TEMPLATE_PATH))
+    prefix_text, full_text = _render_prefix_and_full(record, template=reasoning_template)
+
+    system_block = f"{IM_START_TOKEN}System: 中途追加的系统指令<|im_end|>\n"
+    second_system_block = f"{IM_START_TOKEN}System: 第二条中途系统指令<|im_end|>\n"
+    assert system_block in full_text
+    assert second_system_block in full_text
+    assert full_text.index("中途追加的系统指令") < full_text.index("q2")
+    assert full_text.index("q2") < full_text.index("第二条中途系统指令")
+    assert full_text.count(system_block) == 1
     assert full_text.startswith(prefix_text)
 
 
@@ -1954,6 +2089,158 @@ def test_build_documents_from_sources_skips_json_errors(tokenizer: TRIE_TOKENIZE
     assert events[0]["error_type"] == "JSONDecodeError"
 
 
+@pytest.mark.parametrize("reasoning_key", ["reasoning", "reasoning_content"])
+def test_build_documents_from_sources_skips_reasoning_only_final_assistant(
+    tokenizer: TRIE_TOKENIZER,
+    chat_template,
+    reasoning_key: str,
+):
+    record = {
+        "messages": [
+            {"role": "user", "content": "q"},
+            {"role": "assistant", reasoning_key: "只包含思考", "content": None},
+        ]
+    }
+    source = JsonlSourceLine(
+        text=json.dumps(record, ensure_ascii=False),
+        source_path="reasoning_only.jsonl",
+        line_number=12,
+    )
+    events = []
+    documents = list(
+        build_documents_from_sources(
+            [source],
+            tokenizer=tokenizer,
+            template=chat_template,
+            error_callback=events.append,
+        )
+    )
+
+    assert documents == []
+    assert len(events) == 1
+    assert events[0]["skipped"] is True
+    assert events[0]["skip_reason"] == "empty_final_assistant_without_tool_calls"
+    assert events[0]["source_path"] == "reasoning_only.jsonl"
+
+
+@pytest.mark.parametrize("content", [None, "", " \n "])
+def test_build_documents_from_sources_skips_empty_final_assistant_without_reasoning_or_tool_calls(
+    tokenizer: TRIE_TOKENIZER,
+    chat_template,
+    content,
+):
+    source = JsonlSourceLine(
+        text=json.dumps({"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": content}]}),
+        source_path="empty_final.jsonl",
+        line_number=20,
+    )
+    events = []
+    documents = list(
+        build_documents_from_sources(
+            [source],
+            tokenizer=tokenizer,
+            template=chat_template,
+            error_callback=events.append,
+        )
+    )
+
+    assert documents == []
+    assert len(events) == 1
+    assert events[0]["skipped"] is True
+    assert events[0]["skip_reason"] == "empty_final_assistant_without_tool_calls"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '{"risk":"low","decision":"allow"}',
+        '{\n  "risk": "medium",\n  "decision": "deny",\n  "reason": "requires approval"\n}',
+        '{"Risk":"high","Decision":"deny"}',
+    ],
+)
+def test_build_documents_from_sources_skips_risk_decision_json_answers(
+    tokenizer: TRIE_TOKENIZER,
+    chat_template,
+    content: str,
+):
+    source = JsonlSourceLine(
+        text=json.dumps({"messages": [{"role": "user", "content": "review this action"}, {"role": "assistant", "content": content}]}),
+        source_path="risk_decision.jsonl",
+        line_number=21,
+    )
+    events = []
+    documents = list(
+        build_documents_from_sources(
+            [source],
+            tokenizer=tokenizer,
+            template=chat_template,
+            error_callback=events.append,
+        )
+    )
+
+    assert documents == []
+    assert len(events) == 1
+    assert events[0]["skipped"] is True
+    assert events[0]["skip_reason"] == "risk_decision_json_answer"
+
+
+def test_build_documents_from_sources_keeps_json_without_risk_and_decision_pair(
+    tokenizer: TRIE_TOKENIZER,
+    chat_template,
+):
+    source = JsonlSourceLine(
+        text=json.dumps({"messages": [{"role": "user", "content": "q"}, {"role": "assistant", "content": '{"answer":"ok"}'}]}),
+        source_path="ordinary_json.jsonl",
+        line_number=22,
+    )
+    events = []
+    documents = list(
+        build_documents_from_sources(
+            [source],
+            tokenizer=tokenizer,
+            template=chat_template,
+            error_callback=events.append,
+        )
+    )
+
+    assert len(documents) == 1
+    assert events == []
+
+
+def test_build_documents_from_sources_keeps_reasoning_with_tool_call(
+    tokenizer: TRIE_TOKENIZER,
+    chat_template,
+):
+    record = {
+        "messages": [
+            {"role": "user", "content": "q"},
+            {
+                "role": "assistant",
+                "reasoning": "准备调用工具",
+                "content": None,
+                "tool_calls": [{"function": {"name": "demo", "arguments": {}}}],
+            },
+        ]
+    }
+    source = JsonlSourceLine(
+        text=json.dumps(record, ensure_ascii=False),
+        source_path="reasoning_tool_call.jsonl",
+        line_number=13,
+    )
+    events = []
+    documents = list(
+        build_documents_from_sources(
+            [source],
+            tokenizer=tokenizer,
+            template=chat_template,
+            error_callback=events.append,
+        )
+    )
+
+    assert len(documents) == 1
+    assert events == []
+
+
 def test_build_documents_from_sources_logs_full_record_on_render_errors(
     tokenizer: TRIE_TOKENIZER,
     chat_template,
@@ -2300,6 +2587,55 @@ def test_cli_main_builds_dataset_and_accepts_flags(tmp_path):
     assert (tmp_path / "cli_out.mask.idx").exists()
 
 
+def test_cli_default_template_preserves_mid_system_and_trains_reasoning(tmp_path):
+    record = {
+        "messages": [
+            {"role": "system", "content": "initial system"},
+            {"role": "user", "content": "first question"},
+            {"role": "assistant", "content": "first answer"},
+            {"role": "system", "content": "mid-conversation system"},
+            {"role": "user", "content": "second question"},
+            {
+                "role": "assistant",
+                "reasoning": "reasoning should be trained",
+                "content": "final answer",
+            },
+        ]
+    }
+    input_path = tmp_path / "gateway_compat.jsonl"
+    input_path.write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
+    output_prefix = tmp_path / "gateway_compat_out"
+
+    make_sft_binidx_main(
+        [
+            str(input_path),
+            "--out-prefix",
+            str(output_prefix),
+            "--vocab",
+            str(VOCAB_PATH),
+            "--pack-length",
+            "512",
+            "--no-shuffle",
+            "--no-progress",
+        ]
+    )
+
+    tokenizer = TRIE_TOKENIZER(str(VOCAB_PATH), strict_length=True)
+    token_dataset = MMapIndexedDataset(str(output_prefix))
+    mask_dataset = MMapIndexedDataset(mask_prefix_path(str(output_prefix)))
+    token_ids = token_dataset[0].astype(int).tolist()
+    loss_mask = mask_dataset[0].astype(int).tolist()
+    rendered = tokenizer.decode(token_ids)
+    trained = tokenizer.decode(
+        [token_id for token_id, mask in zip(token_ids, loss_mask) if mask]
+    )
+
+    assert rendered.index("mid-conversation system") < rendered.index("second question")
+    assert "<think>\nreasoning should be trained\n</think>\n\nfinal answer" in rendered
+    assert "reasoning should be trained" in trained
+    assert "final answer" in trained
+
+
 def test_cli_main_accepts_legacy_explicit_pack_length(tmp_path):
     input_path = tmp_path / "cli_legacy.jsonl"
     input_path.write_text(THINK_SAMPLE_PATH.read_text(encoding="utf-8"), encoding="utf-8")
@@ -2485,7 +2821,7 @@ def test_arg_parser_defaults_and_overrides():
     args = parser.parse_args(["sample.jsonl"])
     assert args.input_jsonl == ["sample.jsonl"]
     assert args.vocab == "rwkv_vocab_v20260603.txt"
-    assert args.chat_template == "data/SFT/sample/chat_template.jinja"
+    assert args.chat_template == "data/SFT/sample/chat_template_gateway_compat.jinja"
     assert args.n_epoch == 1
     assert args.seed == 1234
     assert args.num_workers == 1
@@ -2562,6 +2898,11 @@ def test_arg_parser_defaults_and_overrides():
     assert overridden.progress is False
     assert overridden.progress_interval == 1.5
     assert overridden.error_log == "errors.jsonl"
+
+    legacy_template = parser.parse_args(
+        ["sample.jsonl", "--chat-template", "data/SFT/sample/chat_template.jinja"]
+    )
+    assert legacy_template.chat_template == "data/SFT/sample/chat_template.jinja"
 
 
 def test_cli_main_rejects_ambiguous_pack_and_pad_flags(tmp_path):

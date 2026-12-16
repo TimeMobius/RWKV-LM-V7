@@ -23,6 +23,7 @@ ASSISTANT_PREFIX = "<|im_start|>Assistant: "
 IM_END_TOKEN = "<|im_end|>"
 EOD_TOKEN = "<|endoftext|>"
 NO_THINKING_PREFIX = "<think>\n\n</think>\n\n"
+GATEWAY_COMPAT_TEMPLATE_NAME = "chat_template_gateway_compat.jinja"
 
 
 def index_file_path(prefix_path: str) -> str:
@@ -107,6 +108,10 @@ class SFTDocumentBuildError(ValueError):
 
     def __reduce__(self):
         return (type(self), (self.event,))
+
+
+class SFTRecordSkipped(SFTDocumentBuildError):
+    """A valid source record intentionally excluded by an SFT quality rule."""
 
 
 def _tojson_filter(obj, ensure_ascii=False):
@@ -205,11 +210,16 @@ def normalize_tool_calls(tool_calls: Sequence[dict] | None):
     return normalized
 
 
-def normalize_record(record: dict) -> dict:
+def normalize_record(record: dict, *, include_gateway_reasoning: bool = False) -> dict:
     normalized = copy.deepcopy(record)
     for message in normalized.get("messages", []):
-        if message.get("role") == "assistant" and message.get("tool_calls"):
-            message["tool_calls"] = normalize_tool_calls(message.get("tool_calls"))
+        if message.get("role") == "assistant":
+            if include_gateway_reasoning:
+                reasoning = message.get("reasoning")
+                if isinstance(reasoning, str) and reasoning:
+                    message["reasoning_content"] = reasoning
+            if message.get("tool_calls"):
+                message["tool_calls"] = normalize_tool_calls(message.get("tool_calls"))
     return normalized
 
 
@@ -299,6 +309,23 @@ def last_assistant_message(messages: Sequence[dict]) -> dict | None:
 
 def _assistant_has_existing_think(content: str) -> bool:
     return "</think>" in content
+
+
+def _assistant_message_has_thinking(
+    message: dict,
+    *,
+    include_external_reasoning: bool = False,
+) -> bool:
+    """Return whether an assistant message already supplies a thinking block."""
+    content = visible_text(message.get("content"))
+    if _assistant_has_existing_think(content):
+        return True
+    if not include_external_reasoning:
+        return False
+    return any(
+        isinstance(message.get(key), str) and bool(message[key])
+        for key in ("reasoning_content", "reasoning")
+    )
 
 
 def _preview_text(value, *, limit: int = 240) -> str:
@@ -452,14 +479,21 @@ def _messages_before_last_assistant(messages: Sequence[dict]) -> list[dict]:
     return copy.deepcopy(list(messages[:last_index]))
 
 
-def _messages_with_normalized_final_assistant(messages: Sequence[dict]) -> list[dict]:
+def _messages_with_normalized_final_assistant(
+    messages: Sequence[dict],
+    *,
+    include_external_reasoning: bool = False,
+) -> list[dict]:
     normalized_messages = copy.deepcopy(list(messages))
     last_index = last_assistant_content_index(normalized_messages)
     if last_index is None:
         return normalized_messages
 
     content = visible_text(normalized_messages[last_index].get("content"))
-    if not _assistant_has_existing_think(content):
+    if not _assistant_message_has_thinking(
+        normalized_messages[last_index],
+        include_external_reasoning=include_external_reasoning,
+    ):
         normalized_messages[last_index]["content"] = NO_THINKING_PREFIX + content
     return normalized_messages
 
@@ -670,7 +704,11 @@ def compile_chat_template(template_text: str):
 
 def load_chat_template(template_path: str):
     template_text = Path(template_path).read_text(encoding="utf-8")
-    return compile_chat_template(template_text)
+    template = compile_chat_template(template_text)
+    template.supports_gateway_reasoning = (
+        Path(template_path).name == GATEWAY_COMPAT_TEMPLATE_NAME
+    )
+    return template
 
 
 def _prepare_render_inputs(
@@ -678,8 +716,12 @@ def _prepare_render_inputs(
     *,
     current_date: str | None = None,
     current_location: str | None = None,
+    include_gateway_reasoning: bool = False,
 ) -> tuple[list[dict], list[dict] | None]:
-    normalized = normalize_record(record)
+    normalized = normalize_record(
+        record,
+        include_gateway_reasoning=include_gateway_reasoning,
+    )
     messages = trim_trailing_tool_messages(normalized["messages"])
     if current_date is not None or current_location is not None:
         system_message, _ = split_system_and_conversation(messages)
@@ -704,10 +746,12 @@ def _render_prefix_and_full(
     current_date: str | None = None,
     current_location: str | None = None,
 ) -> tuple[str, str]:
+    include_external_reasoning = bool(getattr(template, "supports_gateway_reasoning", False))
     messages, tools = _prepare_render_inputs(
         record,
         current_date=current_date,
         current_location=current_location,
+        include_gateway_reasoning=include_external_reasoning,
     )
     final_assistant = last_assistant_message(messages)
     if final_assistant is None:
@@ -715,10 +759,15 @@ def _render_prefix_and_full(
     if messages[-1].get("role") != "assistant":
         raise ValueError("SFT record must end with an assistant message after trimming trailing tool messages.")
 
-    final_content = visible_text(final_assistant.get("content"))
-    has_existing_think = _assistant_has_existing_think(final_content)
+    has_existing_think = _assistant_message_has_thinking(
+        final_assistant,
+        include_external_reasoning=include_external_reasoning,
+    )
     prefix_messages = _messages_before_last_assistant(messages)
-    full_messages = _messages_with_normalized_final_assistant(messages)
+    full_messages = _messages_with_normalized_final_assistant(
+        messages,
+        include_external_reasoning=include_external_reasoning,
+    )
 
     prefix_text = _render_template(
         template,
@@ -1115,6 +1164,34 @@ def _build_document_from_source_line(
         record = json.loads(source.text)
     except json.JSONDecodeError as exc:
         raise SFTDocumentBuildError(_source_error_event(source, exc)) from exc
+    messages = record.get("messages") if isinstance(record, dict) else None
+    final_assistant = last_assistant_message(messages) if isinstance(messages, list) else None
+    if final_assistant is not None:
+        final_content = visible_text(final_assistant.get("content"))
+        has_tool_calls = bool(final_assistant.get("tool_calls"))
+        skip_reason = None
+        if not final_content.strip() and not has_tool_calls:
+            skip_reason = "empty_final_assistant_without_tool_calls"
+            message = "Final assistant has no visible content or tool calls."
+        else:
+            try:
+                final_json = json.loads(final_content)
+            except (TypeError, json.JSONDecodeError):
+                final_json = None
+            if isinstance(final_json, dict) and {str(key).casefold() for key in final_json} >= {"risk", "decision"}:
+                skip_reason = "risk_decision_json_answer"
+                message = "Final assistant content is a risk/decision JSON classification."
+        if skip_reason is not None:
+            event = {
+                "stage": "quality-filter",
+                "source_path": source.source_path,
+                "line_number": source.line_number,
+                "error_type": "QualityFilter",
+                "error_message": message,
+                "skipped": True,
+                "skip_reason": skip_reason,
+            }
+            raise SFTRecordSkipped(event)
     try:
         document = build_document_from_record(
             record,

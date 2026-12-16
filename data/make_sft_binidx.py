@@ -120,7 +120,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("input_jsonl", type=str, nargs="+")
     parser.add_argument("--out-prefix", "--output-prefix", dest="out_prefix", type=str, default=None)
     parser.add_argument("--vocab", type=str, default="rwkv_vocab_v20260603.txt")
-    parser.add_argument("--chat-template", type=str, default="data/SFT/sample/chat_template.jinja")
+    parser.add_argument(
+        "--chat-template",
+        type=str,
+        default="data/SFT/sample/chat_template_gateway_compat.jinja",
+        help=(
+            "Jinja template path. Defaults to gateway compatibility; select "
+            "data/SFT/sample/chat_template.jinja for legacy rendering."
+        ),
+    )
     parser.add_argument("--n-epoch", type=int, default=1)
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--ctx-len", "--ctx_len", dest="ctx_len", type=int, default=None)
