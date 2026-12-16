@@ -18,14 +18,17 @@ Numeric mapping to this repo's ``RWKV7_CLAMPW_CUDA`` (validated to ~1 bf16 ULP):
 Note the repo kernel takes the *raw* w logits (it applies the soft clamp itself),
 while FLA wants the log decay.
 
-``fla`` is expected to be importable (a recent checkout of
-https://github.com/fla-org/flash-linear-attention on ``sys.path``); the version
-shipped in the training env is too old to have ``fla.ops.cp``.
+The training env now ships a recent ``fla`` (0.6.1, installed from
+https://github.com/fla-org/flash-linear-attention with the ``fla.models`` import
+made optional so it works with the pinned transformers 4.x).  Set
+``RWKV_FLA_PATH`` only if you want to point at a different checkout.
 """
 
 from __future__ import annotations
 
 import os
+import sys
+
 import torch
 
 from .model import (
@@ -43,9 +46,18 @@ W_SCALE = -0.6065306597  # -exp(-0.5), same constant as the CUDA kernel
 _CP_CONTEXT_CACHE: dict = {}
 
 
+def _ensure_fla_importable() -> None:
+    """Optional override: ``RWKV_FLA_PATH`` prepends a different fla checkout."""
+
+    path = os.environ.get("RWKV_FLA_PATH", "")
+    if path and os.path.isdir(path) and path not in sys.path:
+        sys.path.insert(0, path)
+
+
 def get_chunk_rwkv7():
     import importlib
 
+    _ensure_fla_importable()
     mod = importlib.import_module("fla.ops.rwkv7")
     return mod.chunk_rwkv7
 
@@ -55,6 +67,7 @@ def build_cp_context(total_tokens: int, group, device) -> object:
 
     key = (int(total_tokens), id(group))
     if key not in _CP_CONTEXT_CACHE:
+        _ensure_fla_importable()
         from fla.ops.cp import build_cp_context as _build
 
         cu = torch.tensor([0, int(total_tokens)], dtype=torch.long, device=device)

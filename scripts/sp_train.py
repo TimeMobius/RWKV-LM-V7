@@ -44,9 +44,9 @@ os.environ.setdefault("RWKV_KERNEL", "@rwkv3")
 os.environ.setdefault("RWKV_JIT_ON", "0")
 os.environ.setdefault("RWKV_HEAD_L2WRAP_CE_CHUNK", "0")
 os.environ.setdefault("TORCH_EXTENSIONS_DIR", os.path.join(REPO, ".torch_extensions"))
-# a recent flash-linear-attention checkout (needed for fla.ops.cp / the chunked rwkv7 kernel)
-_fla_path = os.environ.get("RWKV_FLA_PATH", "/mnt/data/Codes/fla-latest")
-if os.path.isdir(_fla_path):
+# optional: point at a different flash-linear-attention checkout
+_fla_path = os.environ.get("RWKV_FLA_PATH", "")
+if _fla_path and os.path.isdir(_fla_path):
     sys.path.insert(0, _fla_path)
 
 import numpy as np  # noqa: E402

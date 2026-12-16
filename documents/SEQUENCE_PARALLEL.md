@@ -280,3 +280,43 @@ SP_SIZE=8 DP_SIZE=1 CTX_LEN=262144 ... bash run_13b_sft_profile.sh
 4. FLA CP 要求 `B==1`、local 长度是 64 的倍数、`initial_state/output_final_state` 不可用（我们不需要）。
 5. 仍受 §10.2(b) 的约束：跨 chunk 的状态链是顺序的，所以 CP 的加速来自
    “每 rank 只算 1/SP 的 chunk + tensor core 内核”，而不是把状态链并行化。
+
+### 11.6 环境配置（fla 0.6.1 已装进 env）
+
+环境里原来的 `rwkv-fla 0.7.202506181413` 没有 `fla.ops.cp`，也没有新版 `chunk_rwkv7`
+签名，因此把 clone 的 fla 0.6.1 直接装进环境（不需要 `sys.path` 了）：
+
+```bash
+SP=/mnt/data/anaconda3/envs/rwkv-lm-v7/lib/python3.12/site-packages
+tar -C $SP -czf /mnt/data/backup/fla-0.7-rwkvfla-20250618.tar.gz fla   # 备份旧版
+rsync -a --delete /mnt/data/Codes/fla-latest/fla/ $SP/fla/            # 换成 0.6.1（含本地补丁）
+```
+
+* 补丁只有一处：`fla/__init__.py` 里 `fla.models` / `fla.layers` 的导入改成可选，
+  这样在 transformers 4.52.4 下也能 `import fla`（我们只用 `fla.ops`，它们要求
+  transformers>=5.6 的模型封装不参与）。
+* 回滚：`tar -C $SP -xzf /mnt/data/backup/fla-0.7-rwkvfla-20250618.tar.gz`。
+* `RWKV_FLA_PATH` 现在只是可选的覆盖项（想换别的 checkout 才需要设）。
+* 验证：`python -c "from fla.ops.cp import build_cp_context; from fla.ops.rwkv7 import chunk_rwkv7"`。
+
+### 11.7 数值差异到底有多大（“~1 个 bf16 ULP”）
+
+bf16 有 8 个有效位（7 位显式尾数 + 隐含 1），所以**相邻两个可表示数之间的间距是 2^-8 ≈ 0.39%**。
+对某个输出 `y`，1 ULP = `2^(floor(log2|y|) - 7)`。实测（T=64/H=1 的对照）：
+
+* 全张量最大差 `0.015625`，而该处 `|y| ≈ 3.578` → `2^(1-7) = 0.015625`，即**最坏元素恰好差 1 个
+  bf16 步长**；绝大多数元素差 0 或更小。
+* 传播到训练量（13B、ctx=32768、同 doc、SP=2）：
+
+  | 路径 | loss | grad_norm |
+  |---|---|---|
+  | ulysses（仓库 kernel，fp32 标量递推） | 1.392441 | 27.2773 |
+  | fla chunked+CP（bf16 tensor core 分块） | 1.391856 | 26.4010 |
+
+  loss 相对差 **4.2e-4**，梯度范数差 **3.2%**。小模型上 loss 差 < 1e-6（7 位有效数字内相同），
+  按 token 平均会把逐元素噪声摊平；单样本长上下文（ctx=786432）一次 step 的 loss 差 0.4%。
+
+这不是 bug，而是**两个 kernel 的舍入路径不同**（bf16 tensor-core matmul 的归约顺序 vs
+逐 token 的 fp32 标量递推），无法在 bf16 下做到逐位一致；要一致只能双方都用 fp32（速度优势就没了）。
+训练上无需修改：Adam 的每参数归一化使 3% 的范数差只表现为等效的微小步长差；但**同一次训练不要中途
+切换 kernel**（会带来 1e-4 级的轨迹漂移），需要严格复现时用默认的 `ulysses` 路径。

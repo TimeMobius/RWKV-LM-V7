@@ -633,8 +633,8 @@ if __name__ == "__main__":  # pragma: no cover
     if _sp_world > 1:
         _sp_mode = os.environ.get("RWKV_SP_MODE", "ulysses").lower()
         if _sp_mode == "fla":
-            _fla_path = os.environ.get("RWKV_FLA_PATH", "/mnt/data/Codes/fla-latest")
-            if os.path.isdir(_fla_path) and _fla_path not in sys.path:
+            _fla_path = os.environ.get("RWKV_FLA_PATH", "")
+            if _fla_path and os.path.isdir(_fla_path) and _fla_path not in sys.path:
                 sys.path.insert(0, _fla_path)
             from src import sp_fla
 
