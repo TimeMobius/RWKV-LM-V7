@@ -54,6 +54,34 @@ def _ensure_fla_importable() -> None:
         sys.path.insert(0, path)
 
 
+# The gate here is the *log* decay: log_w = W_SCALE * sigmoid(w_raw), so it always
+# lies in (W_SCALE, 0) = (-0.6065, 0).  That satisfies FLA's tensor-core gate
+# scheme ("safe range approximately [-5, 0)"), which is what RWKV_FLA_TUNE
+# switches on.  Keep this assertion in sync with the constant above.
+GATE_LOWER_BOUND = -0.61
+assert W_SCALE > GATE_LOWER_BOUND
+
+
+def fla_tune_kwargs() -> dict:
+    """Extra `chunk_rwkv7` kwargs selected by ``RWKV_FLA_TUNE``.
+
+    ``safe``   - (default) FLA's M=16 tensor-core gate scheme (safe_gate=True);
+                 measured 1.86x vs 1.49x without it at T=32768/H=64, with the
+                 same numeric drift (see scripts/bench_timemix_variants.py)
+    ``safe64`` - same, plus a 64-token chunk with the bound that licenses it
+                 (no extra gain measured, kept for experiments)
+    """
+
+    tune = os.environ.get("RWKV_FLA_TUNE", "safe").strip().lower()
+    if tune == "safe":
+        return {"safe_gate": True}
+    if tune == "safe64":
+        return {"safe_gate": True, "chunk_size": 64, "lower_bound": GATE_LOWER_BOUND}
+    if tune not in ("", "default"):
+        raise ValueError(f"unknown RWKV_FLA_TUNE={tune!r} (expected 'safe' (default), 'safe64', '' or 'default')")
+    return {}
+
+
 def get_chunk_rwkv7():
     import importlib
 
@@ -110,6 +138,7 @@ def tmix_forward_fla(att, x, v_first, prev, cp_ctx):
         w=log_w.view(shape),
         cp_context=cp_ctx,
         output_final_state=False,
+        **fla_tune_kwargs(),
     )
     mixed = out.reshape(B, Tl, C)
 

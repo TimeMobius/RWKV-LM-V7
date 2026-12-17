@@ -339,3 +339,39 @@ bf16 有 8 个有效位（7 位显式尾数 + 隐含 1），所以**相邻两个
 同时修了一个真 bug：`src/sp_fla.py` 的边界 token 交换漏了子组基址（`base`），
 SP=8（base=0）时不暴露，`SP=4×DP=2` 会连到别的组的 rank 上导致挂住；已按 `sp_ulysses`
 的同样方式传入 `base`，SP=4 的验证因掉电未完成，下次先跑它。
+
+## 12. 训练速度优化（SP 路径）
+
+### 12.1 已落地：FLA 的 tensor-core 门控（`RWKV_FLA_TUNE`）
+
+FLA 的 `chunk_rwkv7` 有一个 `safe_gate` 模式：当 log-decay 落在一个安全区间
+（约 `[-5, 0)`）时，kernel 可以用 M=16 的 TensorCore 方案加速。本模型的
+`log_w = W_SCALE * sigmoid(w_raw) ∈ (-0.6065, 0)`，天然满足，所以设为默认。
+
+单卡实测（T=32768，fwd+bwd，`scripts/bench_timemix_variants.py`）：
+
+| heads | 仓库 kernel | FLA 默认 | **FLA safe_gate（现默认）** | 与仓库 kernel 的最大相对差 |
+|---|---|---|---|---|
+| 64 | 60.3 ms | 40.4 ms（1.49×） | **32.5 ms（1.86×）** | 4.65e-3 |
+| 8 | 59.4 ms | 16.8 ms（3.53×） | **15.8 ms（3.76×）** | 6.80e-3 |
+
+`RWKV_FLA_TUNE`：`safe`（默认，`safe_gate=True`）、`safe64`（再加 64-token chunk，
+实测无额外收益）、`default`/空（关闭）。数值差与不开启时相同，即 tensor-core
+方案在数学上等价，只是另一种舍入路径。
+
+### 12.2 待验证（需要一台稳定的 8 卡机，按收益排序）
+
+下面这些都只需要改启动脚本/配置，代码已支持或只差一个开关；每项都给出验证方法。
+
+| 优化 | 做法 | 预期 | 验证 |
+|---|---|---|---|
+| ZeRO-3 通信分桶 | `allgather_bucket_size`/`reduce_bucket_size` 64MB → 200MB；`stage3_prefetch_bucket_size` 5e6 → 2e7~5e7；`stage3_max_live_parameters` 2e8 → 5e8 | 减少 all-gather 停顿，长 ctx 下步时 5~15% | 262144/SP=8 各 5 步对比 s/step；注意显存会涨 |
+| 参数常驻 | `stage3_param_persistence_threshold` 0 → 1e6~1e7（小参数不再每次 all-gather） | 少量加速 + 少量显存 | 同上 |
+| 梯度累积 | SP 下每步只有 1 条样本，`accumulate_grad_batches` 2~4 可摊薄每步固定的集合通信开销并修正有效 batch | 10% 量级；对收敛也更合理 | 同 ctx 下比较 step 时间与 loss |
+| checkpoint 粒度 | 现在每 block 都 checkpoint（`grad_cp=1`）；可改成每 2 个 block 一次 | 省一半重算，+1 个 block 的激活 | 同显存下比 s/step |
+| 边界 token 交换 | 每层 2 次 8KB 的 send/recv（61 层共 122 次小消息）；可合并成每层 1 次或与计算重叠 | 1~3% | nsys 或直接看 s/step |
+| 预取（“预填充”） | 即上表的 `stage3_prefetch_bucket_size` / `max_live_parameters`；DS 会把下一层的参数提前 all-gather | 与通信分桶同一项 | — |
+| head CE | 已只对 mask 内的 token 计算（SFT 语料通常很稀疏），无需再优化 | — | 日志里 tokens 数 |
+
+**注意**：9.21 目前有间歇性整机掉电（见 `documents/POWER_FAULT_EVIDENCE.md`），
+上面这些 8 卡实验要等硬件修好后再做；单卡/双卡的微基准（12.1）已经完成。
