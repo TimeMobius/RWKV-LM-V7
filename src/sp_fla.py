@@ -119,24 +119,24 @@ def tmix_forward_fla(att, x, v_first, prev, cp_ctx):
     return att.output(mixed), v_first_out
 
 
-def block_forward_fla(block, x, v_first, rank, world, total_tokens, cp_ctx):
+def block_forward_fla(block, x, v_first, rank, world, base, total_tokens, cp_ctx):
     if block.layer_id == 0:
         x = block.ln0(x)
 
     ln1x = block.ln1(x)
-    prev_att = boundary_prev(ln1x[:, -1:, :], rank, world, 0).to(ln1x.dtype)
+    prev_att = boundary_prev(ln1x[:, -1:, :], rank, world, base).to(ln1x.dtype)
     x_attn, v_first = tmix_forward_fla(block.att, ln1x, v_first, prev_att, cp_ctx)
     x = x + x_attn
 
     ln2x = block.ln2(x)
-    prev_ffn = boundary_prev(ln2x[:, -1:, :], rank, world, 0).to(ln2x.dtype)
+    prev_ffn = boundary_prev(ln2x[:, -1:, :], rank, world, base).to(ln2x.dtype)
     x_wide = torch.cat((prev_ffn, ln2x), dim=1)
     ffn_out = _CmixLayerV2Fn.apply(x_wide, block.ffn.x_k.view(-1), block.ffn.key.weight, block.ffn.value.weight)
     x = x + ffn_out[:, 1:]
     return x, v_first
 
 
-def features_forward_fla(model, idx, rank, world, group, use_grad_cp=True):
+def features_forward_fla(model, idx, rank, world, group, base=0, use_grad_cp=True):
     """Model body for one token chunk with FLA chunked + CP time mixing."""
 
     args = model.args
@@ -150,11 +150,11 @@ def features_forward_fla(model, idx, rank, world, group, use_grad_cp=True):
             from torch.utils.checkpoint import checkpoint as _ckpt
 
             def _run(xx, _block=block, _v_first=v_first):
-                return block_forward_fla(_block, xx, _v_first, rank, world, total_tokens, cp_ctx)
+                return block_forward_fla(_block, xx, _v_first, rank, world, base, total_tokens, cp_ctx)
 
             x, v_first = _ckpt(_run, x, use_reentrant=False)
         else:
-            x, v_first = block_forward_fla(block, x, v_first, rank, world, total_tokens, cp_ctx)
+            x, v_first = block_forward_fla(block, x, v_first, rank, world, base, total_tokens, cp_ctx)
 
     return model.ln_out(x)
 
@@ -166,6 +166,6 @@ def install(model) -> None:
 
     def _forward_features(idx):
         rank, world, group, base = resolve_sp_context()
-        return features_forward_fla(model, idx, rank, world, group, use_grad_cp=True)
+        return features_forward_fla(model, idx, rank, world, group, base, use_grad_cp=True)
 
     model._forward_features = _forward_features
