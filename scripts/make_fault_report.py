@@ -131,7 +131,7 @@ for i, h in enumerate(hdr):
     rr.font.size = Pt(9.5)
 for i, row in enumerate((
     ("11:01", "13B SFT 训练，8 卡，DeepSpeed 初始化", "硬挂死（BMC 无记录、无 panic）"),
-    ("15:48", "vLLM 推理 + 单卡单元测试", "掉电（Voltage #0x27 → G3）"),
+    ("15:48", "vLLM 推理（DeepSeek-V4.1-Flash，TP=8）", "掉电（Voltage #0x27 → G3）"),
     ("17:08", "vLLM 推理 + dspark 压测", "掉电（Voltage #0x27 → G3）"),
 ), start=1):
     for j, v in enumerate(row):
@@ -149,16 +149,17 @@ para("今天共发生 3 次中断，全部表现为整机不可达、需要人�
 bullet("11:01 左右：8 卡训练（13B SFT，deepspeed_stage_3_offload）在 DeepSpeed 初始化阶段中断。"
        "BMC 本次没有任何电源事件记录，journal 未落盘、无 vmcore——表现为硬挂死（hang）。")
 bullet("15:48:05：中断。BMC 记录完整掉电指纹：S4/S5 soft-off → Voltage #0x27 "
-       "Transition to Non-recoverable → G3: mechanical off。当时机器上同时有 vLLM 服务和"
-       "一次单卡单元测试在跑（单卡、几百 MB）。")
+       "Transition to Non-recoverable → G3: mechanical off。当时正在跑 DeepSeek-V4.1-Flash "
+       "的 vLLM 推理服务（TP=8、1M 上下文、dspark 投机解码）。")
 bullet("17:08:41：中断。同样的掉电指纹（Voltage #0x27 → G3 mechanical off）。"
        "当时正在跑 DeepSeek-V4.1-Flash 的 vLLM 服务 + dspark 压测（qh-dspark 容器）。")
 doc.add_paragraph()
 para("共同点与关键事实：", bold=True)
 bullet("两次有指纹的掉电，GPU 实测功耗只有 130–190 W/卡（BMC 整机总功耗约 1.2 kW），"
        "远低于当时 300 W 的功耗上限、更远低于 600 W 的硬件上限——所以不是“显卡功耗打满”触发。")
-bullet("11:00 那次甚至发生在 GPU 几乎空闲的初始化阶段（每卡约 100 W）。"
-       "结合 15:48 那次（单卡测试 + 推理）与本周此前 7 次，故障与 GPU 负载大小没有稳定的相关性。")
+bullet("即便 GPU 几乎空闲时也会发生：12/15 15:20 那次是 8 卡、权重已上卡、GPU 利用率 0%（约 100 W/卡），"
+       "12/18 11:01 那次死在 DeepSpeed 初始化（GPU 基本空闲）。结合本周此前 7 次，"
+       "故障与 GPU 负载大小没有稳定的相关性。")
 bullet("三次都没有内核 panic、没有 vmcore、没有 GPU Xid / ECC 错误、没有温度异常。")
 para("结论：这是主机侧（供电 / 主板 / CPU / 内存方向）的间歇性硬件故障，不是训练代码或推理代码的问题。"
      "建议按 §7 的清单交给运维/厂商排查。", bold=True)
@@ -170,9 +171,8 @@ rows = [
     ("11:01", "训练日志停在 DeepSpeed 初始化（“Enabling DeepSpeed BF16.”），无 traceback", "无 SEL 记录"),
     ("11:02", "机器失联；journal 无上一启动记录、/var/crash 空", "疑似硬挂死"),
     ("14:00:03", "人工上电；14:00:41 系统自重启一次，14:04–14:07 网络恢复", "SEL 302–322"),
-    ("15:45", "我跑单卡单元测试（pytest，3 个测试文件，GPU 占用 <1 GB）", "—"),
-    ("15:48:05", "中断：S4/S5 soft-off → Voltage #0x27 non-recoverable → G3 mechanical off",
-     "SEL 323–32f"),
+    ("15:48:05", "中断（vLLM 推理中）：S4/S5 soft-off → Voltage #0x27 non-recoverable → "
+                 "G3 mechanical off", "SEL 323–32f"),
     ("16:16:49", "人工上电，16:18:47 进入 S0，16:25 网络恢复", "SEL 330–345"),
     ("16:52–16:54", "8k 上下文 baseline 压测完成（qh 容器，成功率 100%）", "baseline_8k.csv"),
     ("17:06:28", "启动 dspark 压测容器 qh-dspark；vLLM 服务在跑", "docker inspect"),
@@ -222,15 +222,13 @@ para("BMC：11:00–11:02 之间没有任何 SEL 条目（对比下面两次有�
      "而内核已设置 kernel.panic=20 与 hardlockup_panic=1——如果是 panic 会在 20 秒内自动重启。"
      "因此判断为硬挂死，而不是掉电、也不是内核 panic。")
 
-doc.add_heading("3.2 15:48 —— vLLM 服务 + 单卡单元测试期间（掉电）", level=2)
+doc.add_heading("3.2 15:48 —— vLLM 推理期间（掉电）", level=2)
 para("当时的命令：")
 code("# 推理服务（宿主机上的 docker 容器 v41，容器内进程）：\n"
      "vllm serve --model /models/DeepSeek-V4.1-Flash-1214 \\\n"
      "  --served-model-name deepseek-v4.1-flash DeepSeek-V4.1-Flash DeepSeek-V4.1-Flash-1214 \\\n"
      "  --tensor-parallel-size 8 --max-model-len 1048576 --gpu-memory-utilization 0.92 \\\n"
-     "  --max-num-seqs 128 --max-num-batched-tokens 32768 ... --speculative-config '{\"method\":\"dspark\"}'\n\n"
-     "# 同时我在跑（单卡）：\n"
-     "CUDA_VISIBLE_DEVICES=0 pytest tests/test_sp_config.py tests/test_sp_ulysses.py tests/test_sp_fla.py")
+     "  --max-num-seqs 128 --max-num-batched-tokens 32768 ... --speculative-config '{\"method\":\"dspark\"}'")
 para("BMC SEL 原始记录：")
 code("323 | 12/18/2026 | 15:48:05 | System Event | OEM System boot event | Asserted\n"
      "324 | 12/18/2026 | 15:48:06 | System ACPI Power State #0x85 | S4/S5: soft-off | Asserted\n"
@@ -304,7 +302,7 @@ rows = [
     ("12/17 12:40", "8 卡 FLA 网格运行中", "Voltage #0x27 → G3"),
     ("12/17 17:28", "4 卡 FLA 网格运行中", "Voltage #0x27 → G3"),
     ("12/18 11:01", "8 卡 DeepSpeed 初始化（GPU 基本空闲）", "无记录 → 硬挂死"),
-    ("12/18 15:48", "vLLM 推理 + 单卡单元测试（130–190 W/卡）", "Voltage #0x27 → G3"),
+    ("12/18 15:48", "vLLM 推理（130–190 W/卡）", "Voltage #0x27 → G3"),
     ("12/18 17:08", "vLLM 推理 + dspark 压测（130–190 W/卡）", "Voltage #0x27 → G3"),
 ]
 t = doc.add_table(rows=len(rows) + 1, cols=3)
