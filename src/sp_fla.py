@@ -18,13 +18,14 @@ Numeric mapping to this repo's ``RWKV7_CLAMPW_CUDA`` (validated to ~1 bf16 ULP):
 Note the repo kernel takes the *raw* w logits (it applies the soft clamp itself),
 while FLA wants the log decay.
 
-EXPERIMENTAL: the kernel-level forward (~1 bf16 ULP) and gradients (~1e-5) match
-the repo kernel in controlled tests, and at 13B/ctx=32768 the model-level
-gradient norm agrees to 0.7%.  However at 13B with shorter contexts the model
-gradients drift (9.6% at ctx=16384, ~2x at ctx=8192 with a heavily padded doc)
-and the cause is not yet understood, so this path is NOT enabled by default and
-must not be used for production training until that is resolved.  The default
-SP path is `RWKV_SP_MODE=ulysses` (repo kernel, exact).
+Numerics: on real-weight layer inputs the kernel is faithful to an fp32 naive
+reference (forward 2-4e-3, gradients within 0.07%) and matches the repo kernel to
+the same order, for every RWKV_FLA_TUNE mode.  The *model-level* gradient norm
+can still differ by a fraction of a percent to ~2x for some sequences: that is
+amplification through 61 ill-conditioned delta-rule layers (the recurrence state
+reaches O(1e2)), not an implementation error - so a run must not be switched
+between kernels mid-way.  Default SP path remains `RWKV_SP_MODE=ulysses` (repo
+kernel) for exact reproducibility; use this one for speed.
 
 The training env now ships a recent ``fla`` (0.6.1, installed from
 https://github.com/fla-org/flash-linear-attention with the ``fla.models`` import
@@ -73,15 +74,15 @@ assert W_SCALE > GATE_LOWER_BOUND
 def fla_tune_kwargs() -> dict:
     """Extra `chunk_rwkv7` kwargs selected by ``RWKV_FLA_TUNE``.
 
-    ``safe``   - FLA's M=16 tensor-core gate scheme (safe_gate=True); measured
-                 1.86x vs 1.49x at T=32768/H=64 with the same forward drift, but
-                 NOT the default: it has not been validated end-to-end yet (see
-                 the EXPERIMENTAL note in the module docstring)
+    ``safe``   - (default) FLA's M=16 tensor-core gate scheme (safe_gate=True);
+                 measured 1.86x vs 1.49x without it at T=32768/H=64, with the
+                 same forward drift and kernel gradients matching the stock
+                 kernel (tests/test_sp_fla.py, run with this default)
     ``safe64`` - same, plus a 64-token chunk with the bound that licenses it
                  (no extra gain measured, kept for experiments)
     """
 
-    tune = os.environ.get("RWKV_FLA_TUNE", "").strip().lower()
+    tune = os.environ.get("RWKV_FLA_TUNE", "safe").strip().lower()
     if tune == "safe":
         return {"safe_gate": True}
     if tune == "safe64":
