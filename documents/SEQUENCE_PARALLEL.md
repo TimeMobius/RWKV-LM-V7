@@ -420,3 +420,21 @@ FLA 的 `chunk_rwkv7` 有一个 `safe_gate` 模式：当 log-decay 落在一个�
 2. **fp32 朴素基准的 decay 维度**：状态按 `[head, V, K]` 存放时，decay 必须
    `unsqueeze(1)`（作用在 K 轴上）；写成 `unsqueeze(-1)` 在 V==K==64 时不报错但结果错，
    会把“基准”本身搞错（本次一度因此得出 93% 的假差异）。
+### 5.1 默认后端（2026-12-18 起）
+
+time-mix 的默认后端已切换为 **FLA**（长上下文收益 1.4~2.5×，短上下文约 3~5%）：
+
+| 场景 | 默认路径 | 日志里会打印 |
+|---|---|---|
+| DP（`RWKV_SP_SIZE=1`） | `fla-dp`：FLA chunked 内核 | `time-mix path: fla-dp` |
+| SP（`RWKV_SP_SIZE>1`） | `fla-sp`：FLA chunked + Context Parallel | `time-mix path: fla-sp` |
+
+回退方式：
+
+* 想用仓库自带 kernel：`RWKV_SP_MODE=ulysses`（SP）、`RWKV_TMIX=stock`（DP）；
+* 环境里没有带 `fla.ops.cp` 的 fla 时，`src/sp_config.py` 会**自动回退**到
+  `ulysses`/`stock` 并在日志里说明原因，不会因为缺依赖而训练失败；
+* 想全局关掉 FLA：`RWKV_SP_MODE=ulysses RWKV_TMIX=stock`。
+
+注意两点：FLA 每个新的 `(T, H)` 形状首次调用会 Triton autotune（约 1~1.5 分钟）；
+且它和仓库 kernel 的舍入路径不同（loss 轨迹差 ~1e-3），不要在同一训练里中途切换。

@@ -630,28 +630,23 @@ if __name__ == "__main__":  # pragma: no cover
     model = RWKV(args)
 
     _sp_world = int(os.environ.get("RWKV_SP_SIZE", "1") or 1)
-    _tmix_mode = os.environ.get("RWKV_TMIX", "").lower()
-    if _sp_world > 1:
-        _sp_mode = os.environ.get("RWKV_SP_MODE", "ulysses").lower()
-        if _sp_mode == "fla":
-            _fla_path = os.environ.get("RWKV_FLA_PATH", "")
-            if _fla_path and os.path.isdir(_fla_path) and _fla_path not in sys.path:
-                sys.path.insert(0, _fla_path)
-            from src import sp_fla
+    from src.sp_config import resolve_time_mix
 
-            sp_fla.install(model)
-            rank_zero_info(f"########## Sequence parallel (FLA chunked + CP) enabled: sp_world={_sp_world} ##########")
-        else:
-            from src import sp_ulysses
-
-            sp_ulysses.install(model)
-            rank_zero_info(f"########## Sequence parallel (Ulysses) enabled: sp_world={_sp_world} ##########")
-    elif _tmix_mode == "fla":
-        # plain data parallel, but with FLA's chunked (tensor-core) time mixer
+    _mix_path, _mix_reason = resolve_time_mix(_sp_world)
+    rank_zero_info(
+        f"########## time-mix path: {_mix_path} (sp_world={_sp_world}; {_mix_reason}) ##########"
+    )
+    if _mix_path in ("fla-sp", "fla-dp"):
+        _fla_path = os.environ.get("RWKV_FLA_PATH", "")
+        if _fla_path and os.path.isdir(_fla_path) and _fla_path not in sys.path:
+            sys.path.insert(0, _fla_path)
         from src import sp_fla
 
         sp_fla.install(model)
-        rank_zero_info("########## Time mixing via FLA chunked kernel (no SP) ##########")
+    elif _mix_path == "ulysses":
+        from src import sp_ulysses
+
+        sp_ulysses.install(model)
 
     if len(args.load_model) == 0 or args.train_stage == 1:  # shall we build the initial weights?
         init_weight_name = f"{args.proj_dir}/rwkv-init.pth"
