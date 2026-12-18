@@ -243,9 +243,16 @@ def run(args):
 
         if sp_world == 1:
             # ---- single-process reference ----------------------------------
-            hidden, _, _, _ = sp_model.features_forward(
-                model, x, None, None, None, use_grad_cp=args.grad_cp
-            )
+            if args.tmix == "fla":
+                from src import sp_fla
+
+                hidden = sp_fla.features_forward_fla(
+                    model, x, 0, 1, None, use_grad_cp=args.grad_cp
+                )
+            else:
+                hidden, _, _, _ = sp_model.features_forward(
+                    model, x, None, None, None, use_grad_cp=args.grad_cp
+                )
             loss_norm = head_masked_cross_entropy_cuda(hidden, model.head.weight, y, m, args.fused_ce_chunk)
             loss = loss_norm
             loss.backward()
@@ -387,6 +394,8 @@ def run(args):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--sp", type=int, default=1, help="sequence-parallel ranks (== world size)")
+    p.add_argument("--tmix", choices=["stock", "fla"], default="stock",
+                   help="time-mix kernel for the single-process path")
     p.add_argument("--sp-mode", choices=["chain", "ulysses", "fla"], default="chain",
                    help="chain = sequential chunk handoff (state passing); ulysses = parallel head-split")
     p.add_argument("--data-file", required=True, help="binidx prefix (expects .bin/.idx/.mask.*)")

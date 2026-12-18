@@ -630,6 +630,7 @@ if __name__ == "__main__":  # pragma: no cover
     model = RWKV(args)
 
     _sp_world = int(os.environ.get("RWKV_SP_SIZE", "1") or 1)
+    _tmix_mode = os.environ.get("RWKV_TMIX", "").lower()
     if _sp_world > 1:
         _sp_mode = os.environ.get("RWKV_SP_MODE", "ulysses").lower()
         if _sp_mode == "fla":
@@ -645,6 +646,12 @@ if __name__ == "__main__":  # pragma: no cover
 
             sp_ulysses.install(model)
             rank_zero_info(f"########## Sequence parallel (Ulysses) enabled: sp_world={_sp_world} ##########")
+    elif _tmix_mode == "fla":
+        # plain data parallel, but with FLA's chunked (tensor-core) time mixer
+        from src import sp_fla
+
+        sp_fla.install(model)
+        rank_zero_info("########## Time mixing via FLA chunked kernel (no SP) ##########")
 
     if len(args.load_model) == 0 or args.train_stage == 1:  # shall we build the initial weights?
         init_weight_name = f"{args.proj_dir}/rwkv-init.pth"
