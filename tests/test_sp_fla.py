@@ -96,6 +96,60 @@ def test_fla_matches_stock_kernel_tiny() -> None:
     assert rel < 1e-2, rel
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_fla_kernel_gradients_match() -> None:
+    """The *backward* of the FLA kernel must match the stock kernel.
+
+    The forward-only check above (and the tiny model) can pass while the
+    time-mix backward is broken, so gradients through r/k/v/a/b are compared
+    directly.
+    """
+
+    _require_fla_cp()
+    from src.model import RWKV7_CLAMPW_CUDA
+    from fla.ops.rwkv7 import chunk_rwkv7
+    from src.sp_fla import W_SCALE
+
+    dev = torch.device("cuda", torch.cuda.current_device())
+    torch.cuda.set_device(dev)
+    T, H, K = 1024, 2, 64
+    C = H * K
+    gen = torch.Generator(device="cpu").manual_seed(0)
+
+    base = {
+        "r": (torch.randn(1, T, C, generator=gen)).to(torch.bfloat16).to(dev),
+        "k": (torch.randn(1, T, C, generator=gen) * 0.5).to(torch.bfloat16).to(dev),
+        "v": (torch.randn(1, T, C, generator=gen) * 0.5).to(torch.bfloat16).to(dev),
+        "a": (torch.rand(1, T, C, generator=gen) * 0.5).to(torch.bfloat16).to(dev),
+        "w": (torch.randn(1, T, C, generator=gen) * 0.5).to(torch.bfloat16).to(dev),
+    }
+    dy = torch.randn(1, T, C, generator=gen).to(torch.bfloat16).to(dev)
+
+    def grads(use_fla):
+        ins = {k: t.detach().clone().requires_grad_(True) for k, t in base.items()}
+        kk = torch.nn.functional.normalize(ins["k"].view(1, T, H, K) * 0.7, dim=-1, p=2.0)
+        k_mod = ins["k"].view(1, T, H, K) * (1 + (ins["a"].view(1, T, H, K) - 1) * 1.02)
+        if use_fla:
+            out, _ = chunk_rwkv7(
+                r=ins["r"].view(1, T, H, K), k=k_mod, v=ins["v"].view(1, T, H, K),
+                a=-kk, b=kk * ins["a"].view(1, T, H, K),
+                w=W_SCALE * torch.sigmoid(ins["w"].view(1, T, H, K)),
+                output_final_state=False,
+            )
+            y = out.reshape(1, T, C)
+        else:
+            y = RWKV7_CLAMPW_CUDA(
+                ins["r"], ins["w"], k_mod.view(1, T, C), ins["v"],
+                -kk.view(1, T, C), (kk * ins["a"].view(1, T, H, K)).view(1, T, C),
+            )
+        (y.float() * dy.float()).sum().backward()
+        return {k: t.grad.float().norm().item() for k, t in ins.items()}
+
+    stock, fla = grads(False), grads(True)
+    for name in base:
+        assert fla[name] == pytest.approx(stock[name], rel=1e-3), (name, stock[name], fla[name])
+
+
 def _run(cmd, env_extra=None):
     env = os.environ.copy()
     if env_extra:

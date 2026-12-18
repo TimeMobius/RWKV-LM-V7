@@ -375,3 +375,39 @@ FLA 的 `chunk_rwkv7` 有一个 `safe_gate` 模式：当 log-decay 落在一个�
 
 **注意**：9.21 目前有间歇性整机掉电（见 `documents/POWER_FAULT_EVIDENCE.md`），
 上面这些 8 卡实验要等硬件修好后再做；单卡/双卡的微基准（12.1）已经完成。
+
+## 13. FLA 路径的梯度等价性：当前结论（重要）
+
+### 13.1 已确认的
+
+* **kernel 级**：`chunk_rwkv7` 与仓库 CUDA kernel 相比，前向最大相对差 ~1 bf16 ULP
+  （4.65e-3 @T=32768/H=64），**梯度**（r/k/v/a/b 各自范数）差 **1e-5 量级**，
+  在 T=1024/8192/32768 都一样（`tests/test_sp_fla.py::test_fla_kernel_gradients_match`）。
+* **模型级**：小模型（含随机化 `att.output.weight`，否则 timemix 梯度恒为 0 会假阳性）
+  两条路径梯度完全一致；13B/ctx=32768 时梯度范数差 **0.7%**。
+* `v_first` 用闭包捕获（不作为 checkpoint 输入）**不会**丢梯度（与 `grad_cp=0` 逐位一致）。
+
+### 13.2 尚未解释的偏差
+
+13B 模型、加载真实权重时：
+
+| ctx | 数据 | stock grad_norm | FLA grad_norm | 差异 |
+|---|---|---|---|---|
+| 32768 | 完整 doc（无 padding） | 27.274 | 27.456 | **0.7%** |
+| 16384 | 无 padding | 26.859 | 29.449 | 9.6% |
+| 8192 | 4768 真实 + 3424 pad | 63.949 | 29.943 | **2.14×** |
+
+loss 三者都对得上（≤1e-3），所以是**反向**的偏差，且随 ctx 变短/填充变多而放大。
+小规模复现不出来（kernel 级、小模型都一致），初步怀疑是真实权重下 delta-rule 反向的
+数值条件（FLA 的仿射链在 Ampere+ 上用 TF32x3 而非纯 fp32），但**尚未证实**。
+
+### 13.3 因此的结论
+
+* **生产路径保持 `RWKV_SP_MODE=ulysses`**（仓库 kernel，梯度精确），FLA 路径标记为
+  EXPERIMENTAL，不作为默认；`RWKV_TMIX=fla`（DP 下用 FLA kernel）同理。
+* `RWKV_FLA_TUNE` 的默认值已回退为“关闭”（`safe_gate` 的 +25% 加速度仍在，
+  但既然整条路径的梯度还没验证，就不叠加未验证的开关）。
+* 要启用 FLA 前必须先解决 13.2：建议做法是拿真实权重下某一层的 r/k/v/a/w 输入，
+  在 kernel 级与一个 **fp32 朴素递推参考**（不是仓库 kernel）对比前向与梯度，
+  确认偏差出在哪一侧；若是 FLA 的 TF32x3 反向精度问题，可考虑 `chunk_size=16`
+  或等 FLA 上游修复。
