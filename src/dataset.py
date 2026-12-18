@@ -208,6 +208,11 @@ class MyDataset(Dataset):
             y = torch.tensor(token_ids[1:], dtype=torch.long)
             target_mask = torch.tensor(loss_mask[1:], dtype=torch.float32)
             if sp_world > 1:
+                if args.ctx_len % sp_world != 0:
+                    raise ValueError(
+                        f"ctx_len={args.ctx_len} must be divisible by RWKV_SP_SIZE={sp_world} "
+                        f"so that every SP rank gets the same number of tokens"
+                    )
                 chunk = args.ctx_len // sp_world
                 start = (rank % sp_world) * chunk
                 stop = start + chunk
