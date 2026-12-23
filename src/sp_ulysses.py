@@ -33,16 +33,6 @@ from __future__ import annotations
 import torch
 import torch.distributed as dist
 
-from .model import (
-    RWKV7_CLAMPW_CUDA,
-    _CmixLayerV2Fn,
-    tmix_a_gate_bf16,
-    tmix_kk_pre_bf16_v5,
-    tmix_lnx_rkvres_xg_bf16_v1,
-    tmix_mix6_bf16_v5,
-    tmix_vres_gate_bf16_v1,
-)
-
 
 # ---------------------------------------------------------------------------
 # sequence <-> head redistribution
@@ -185,6 +175,9 @@ def boundary_prev(last_token: torch.Tensor, rank: int, world: int, base: int) ->
 def _shifted_mix6(att, x, prev):
     """Run the stock 6-way mix kernel, using ``prev`` as x[t-1] for t=0."""
 
+    # Import lazily so the pure layout helpers can be tested/imported on a CPU.
+    from .model import tmix_mix6_bf16_v5
+
     x_wide = x if prev is None else torch.cat((prev, x), dim=1)
     outs = tmix_mix6_bf16_v5(
         x_wide,
@@ -215,6 +208,14 @@ def tmix_forward_ulysses(att, x, v_first, rank, world, group, base):
             f"nearest valid sp_size for this world size is {suggestion} "
             f"(world={world} would then run as sp={suggestion} x dp={world // suggestion})"
         )
+
+    from .model import (
+        RWKV7_CLAMPW_CUDA,
+        tmix_a_gate_bf16,
+        tmix_kk_pre_bf16_v5,
+        tmix_lnx_rkvres_xg_bf16_v1,
+        tmix_vres_gate_bf16_v1,
+    )
 
     # 1-token context for the time shift, from the previous chunk.  The last
     # token keeps its autograd link so the gradient can travel back to the
@@ -269,10 +270,12 @@ def tmix_forward_ulysses(att, x, v_first, rank, world, group, base):
 def cmix_forward_ulysses(ffn, x, prev):
     """Channel mixer stays token-parallel; only the time shift crosses ranks."""
 
+    from .fp8 import apply_cmix
+
     if prev is None:
-        return _CmixLayerV2Fn.apply(x, ffn.x_k.view(-1), ffn.key.weight, ffn.value.weight)
+        return apply_cmix(ffn, x)
     x_wide = torch.cat((prev, x), dim=1)
-    out = _CmixLayerV2Fn.apply(x_wide, ffn.x_k.view(-1), ffn.key.weight, ffn.value.weight)
+    out = apply_cmix(ffn, x_wide)
     return out[:, 1:]
 
 

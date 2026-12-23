@@ -26,6 +26,21 @@ NO_THINKING_PREFIX = "<think>\n\n</think>\n\n"
 GATEWAY_COMPAT_TEMPLATE_NAME = "chat_template_gateway_compat.jinja"
 
 
+def build_sft_tokenizer(vocab_path: str):
+    """Return the legacy RWKV TRIE tokenizer or the Qwen4 Fast tokenizer.
+
+    ``RWKV_SFT_DISTILL_MODEL_DIR`` is set by ``data/make_sft_binidx.py
+    --distill`` and is inherited by the process-pool workers.
+    """
+
+    distill_model_dir = os.environ.get("RWKV_SFT_DISTILL_MODEL_DIR", "")
+    if distill_model_dir:
+        from .qwen4_sft import load_qwen4_sft_tokenizer
+
+        return load_qwen4_sft_tokenizer(distill_model_dir)
+    return TRIE_TOKENIZER(vocab_path, strict_length=True)
+
+
 def index_file_path(prefix_path: str) -> str:
     return prefix_path + ".idx"
 
@@ -532,6 +547,8 @@ def _char_mask_from_span(text: str, train_start: int, train_end: int) -> list[in
 
 
 def _tokenize_with_char_spans(tokenizer: TRIE_TOKENIZER, text: str) -> tuple[list[int], list[tuple[int, int]]]:
+    if hasattr(tokenizer, "encode_with_char_spans"):
+        return tokenizer.encode_with_char_spans(text)
     encoded = text.encode("utf-8")
     tokens, byte_spans = tokenizer.encodeBytesWithSpans(encoded)
 
@@ -796,6 +813,10 @@ def build_document_from_record(
     current_date: str | None = None,
     current_location: str | None = None,
 ) -> EncodedDocument:
+    if getattr(tokenizer, "is_qwen4_sft", False):
+        from .qwen4_sft import encode_qwen4_record
+
+        return encode_qwen4_record(record, tokenizer)
     prefix_text, full_text = _render_prefix_and_full(
         record,
         template=template,
@@ -1227,8 +1248,12 @@ def _init_document_worker(
     current_location: str | None,
 ) -> None:
     global _PROCESS_TOKENIZER, _PROCESS_TEMPLATE, _PROCESS_CURRENT_DATE, _PROCESS_CURRENT_LOCATION
-    _PROCESS_TOKENIZER = TRIE_TOKENIZER(vocab_path, strict_length=True)
-    _PROCESS_TEMPLATE = load_chat_template(template_path)
+    _PROCESS_TOKENIZER = build_sft_tokenizer(vocab_path)
+    _PROCESS_TEMPLATE = (
+        None
+        if getattr(_PROCESS_TOKENIZER, "is_qwen4_sft", False)
+        else load_chat_template(template_path)
+    )
     _PROCESS_CURRENT_DATE = current_date
     _PROCESS_CURRENT_LOCATION = current_location
 
@@ -1236,7 +1261,7 @@ def _init_document_worker(
 def _build_document_from_source_line_in_worker(
     source: JsonlSourceLine,
 ) -> BuiltDocument | DocumentBuildFailure:
-    if _PROCESS_TOKENIZER is None or _PROCESS_TEMPLATE is None:
+    if _PROCESS_TOKENIZER is None:
         raise RuntimeError("SFT document worker was not initialized.")
     try:
         return _build_document_from_source_line(
@@ -1298,6 +1323,7 @@ def build_documents_from_sources(
     progress_total: int | None = None,
     progress_group_index: int | None = None,
     progress_group_count: int | None = None,
+    max_source_tokens: int | None = None,
 ) -> Iterable[EncodedDocument]:
     if worker_chunksize <= 0:
         raise ValueError("worker_chunksize must be a positive integer.")
@@ -1305,11 +1331,20 @@ def build_documents_from_sources(
         if tokenizer is None:
             if vocab_path is None:
                 raise ValueError("vocab_path is required when tokenizer is not provided.")
-            tokenizer = TRIE_TOKENIZER(vocab_path, strict_length=True)
-        if template is None:
+            tokenizer = build_sft_tokenizer(vocab_path)
+        if template is None and not getattr(tokenizer, "is_qwen4_sft", False):
             if template_path is None:
                 raise ValueError("template_path is required when template is not provided.")
             template = load_chat_template(template_path)
+    elif num_workers > 1 and max_source_tokens is not None and os.environ.get("RWKV_SFT_DISTILL_MODEL_DIR"):
+        if tokenizer is None:
+            tokenizer = build_sft_tokenizer(vocab_path)
+    if getattr(tokenizer, "is_qwen4_sft", False) and max_source_tokens is not None:
+        from .qwen4_sft import expand_qwen4_text_sources
+
+        sources = expand_qwen4_text_sources(sources, tokenizer, int(max_source_tokens))
+        if progress_total is not None:
+            progress_total = len(sources)
 
     if num_workers <= 1:
         done = 0
@@ -1630,7 +1665,7 @@ def write_best_fit_decreasing_sharded_documents(
     mask_prefix = mask_prefix_path(output_prefix)
     mask_builder = MMapIndexedDatasetBuilder(data_file_path(mask_prefix), dtype=mask_dtype)
     rng = random.Random(seed)
-    tokenizer = TRIE_TOKENIZER(vocab_path, strict_length=True)
+    tokenizer = build_sft_tokenizer(vocab_path)
     pad_token_id = eod_token_id(tokenizer)
     separator = _encode_separator(tokenizer)
     if pack_cache_dir is not None:
@@ -1646,6 +1681,7 @@ def write_best_fit_decreasing_sharded_documents(
         "current_location": current_location,
         "shuffle": shuffle,
         "pack_shard_group_size": pack_shard_group_size,
+        "token_dtype": np.dtype(token_dtype).name,
     }
 
     stats = {
@@ -1743,6 +1779,7 @@ def write_best_fit_decreasing_sharded_documents(
                 progress_total=len(shuffled_sources),
                 progress_group_index=group_index,
                 progress_group_count=group_count,
+                max_source_tokens=pack_length,
             )
             filter_stats = FilterStats()
             documents = iter_filtered_documents(
@@ -1867,6 +1904,7 @@ def build_binidx_dataset(
 
     input_paths = normalize_input_paths(input_jsonl)
     prefix = output_prefix or default_output_prefix(input_jsonl)
+    token_dtype = np.int32 if os.environ.get("RWKV_SFT_DISTILL_MODEL_DIR") else np.uint16
 
     if pack_length is not None and pack_strategy == "best-fit-decreasing":
         stats = write_best_fit_decreasing_sharded_documents(
@@ -1886,9 +1924,10 @@ def build_binidx_dataset(
             pack_cache_dir=pack_cache_dir,
             progress_callback=progress_callback,
             error_callback=error_callback,
+            token_dtype=token_dtype,
         )
     else:
-        tokenizer = TRIE_TOKENIZER(vocab_path, strict_length=True)
+        tokenizer = build_sft_tokenizer(vocab_path)
         sources = load_jsonl_sources(input_paths, num_workers=num_workers, progress_callback=progress_callback)
         rng = random.Random(seed)
         shuffled_sources = shuffled_epoch_sources(sources, n_epoch, rng, shuffle=shuffle)
@@ -1912,6 +1951,7 @@ def build_binidx_dataset(
             progress_callback=progress_callback,
             error_callback=nonpacked_error_callback,
             progress_total=len(shuffled_sources),
+            max_source_tokens=pack_length if pack_length is not None else pad_length,
         )
 
         max_source_length = pack_length if pack_length is not None else pad_length
@@ -1933,7 +1973,7 @@ def build_binidx_dataset(
                 pad_token_id=eod_token_id(tokenizer),
             )
 
-        stats = write_documents(prefix, documents)
+        stats = write_documents(prefix, documents, token_dtype=token_dtype)
         stats["source_lines"] = len(sources)
         stats["source_documents"] = len(shuffled_sources)
         stats["filtered_documents"] = filtered_documents

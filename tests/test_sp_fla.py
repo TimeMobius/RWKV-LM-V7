@@ -8,11 +8,13 @@ with ``fla.ops.cp``) is not installed these tests skip instead of failing.
 from __future__ import annotations
 
 import importlib.util
+import math
 import os
 import re
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -27,9 +29,11 @@ os.environ.setdefault("TORCH_EXTENSIONS_DIR", str(Path(__file__).resolve().paren
 
 ROOT = Path(__file__).resolve().parents[1]
 
-_HAS_FLA_CP = (
-    importlib.util.find_spec("fla") is not None
-    and importlib.util.find_spec("fla.ops.cp") is not None
+_FLA_SPEC = importlib.util.find_spec("fla")
+_HAS_FLA_CP = bool(
+    _FLA_SPEC is not None
+    and _FLA_SPEC.origin is not None
+    and (Path(_FLA_SPEC.origin).parent / "ops" / "cp" / "__init__.py").is_file()
 )
 
 
@@ -49,11 +53,64 @@ def test_w_scale_matches_cuda_kernel() -> None:
     assert float(match.group(1)) == pytest.approx(sp_fla.W_SCALE, rel=0, abs=0)
 
 
+def test_w_scale_formula_and_bf16_gate_bound() -> None:
+    from src import sp_fla
+
+    assert sp_fla.W_SCALE == pytest.approx(-math.exp(-0.5), rel=0, abs=1e-9)
+    assert sp_fla.W_SCALE > sp_fla.GATE_LOWER_BOUND
+    # CPU-only check of the cast that feeds the kernel. The range includes 0
+    # because bf16 underflows tiny positive decays, which is still a safe gate.
+    w_raw = torch.linspace(-100.0, 100.0, 10_001, dtype=torch.float32)
+    log_w = (sp_fla.W_SCALE * torch.sigmoid(w_raw)).to(torch.bfloat16)
+    assert float(log_w.min()) > sp_fla.GATE_LOWER_BOUND
+    assert float(log_w.max()) <= 0.0
+
+
+def test_fla_tune_kwargs_validation(monkeypatch) -> None:
+    from src import sp_fla
+
+    monkeypatch.delenv("RWKV_FLA_TUNE", raising=False)
+    assert sp_fla.fla_tune_kwargs() == {"safe_gate": True}
+    monkeypatch.setenv("RWKV_FLA_TUNE", "safe64")
+    assert sp_fla.fla_tune_kwargs() == {
+        "safe_gate": True,
+        "chunk_size": 64,
+        "lower_bound": sp_fla.GATE_LOWER_BOUND,
+    }
+    monkeypatch.setenv("RWKV_FLA_TUNE", "default")
+    assert sp_fla.fla_tune_kwargs() == {}
+    monkeypatch.setenv("RWKV_FLA_TUNE", "bogus")
+    with pytest.raises(ValueError, match="unknown RWKV_FLA_TUNE"):
+        sp_fla.fla_tune_kwargs()
+
+
+def test_fla_rejects_local_tokens_not_multiple_of_64_before_model_import() -> None:
+    from src import sp_fla
+
+    att = SimpleNamespace(n_head=1, head_size=64)
+    x = torch.empty((1, 63, 64))
+    with pytest.raises(ValueError, match="multiple of 64"):
+        sp_fla.tmix_forward_fla(att, x, torch.empty_like(x), None, None)
+
+
+def test_fla_cp_rejects_batch_gt_one_before_model_forward() -> None:
+    from src import sp_fla
+
+    idx = torch.empty((2, 4), dtype=torch.long)
+    with pytest.raises(ValueError, match="micro_bsz=1"):
+        sp_fla.features_forward_fla(
+            SimpleNamespace(args=None), idx, rank=0, world=2, group=None
+        )
+
+
+@pytest.mark.parametrize("tune", ["default", "safe", "safe64"])
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-def test_fla_matches_stock_kernel_tiny() -> None:
+def test_fla_matches_stock_kernel_tiny(tune: str, monkeypatch) -> None:
     """Same recurrence, two implementations: they must agree to ~1 bf16 ULP."""
 
     _require_fla_cp()
+    monkeypatch.setenv("RWKV_FLA_TUNE", tune)
+    from src import sp_fla
     from src.model import RWKV7_CLAMPW_CUDA
     from fla.ops.rwkv7 import chunk_rwkv7
 
@@ -77,7 +134,7 @@ def test_fla_matches_stock_kernel_tiny() -> None:
         -kk.view(1, T, K).to(dev), (kk * a_sig.view(1, T, H, K)).view(1, T, K).to(dev),
     ).float()
 
-    from src.sp_fla import W_SCALE
+    W_SCALE = sp_fla.W_SCALE
 
     log_w = W_SCALE * torch.sigmoid(w_raw.view(1, T, H, K))
     out, _ = chunk_rwkv7(
@@ -88,6 +145,7 @@ def test_fla_matches_stock_kernel_tiny() -> None:
         b=(kk * a_sig.view(1, T, H, K)).to(dev),
         w=log_w.to(dev),
         output_final_state=False,
+        **sp_fla.fla_tune_kwargs(),
     )
     y_fla = out.reshape(1, T, K).float()
 
@@ -96,19 +154,22 @@ def test_fla_matches_stock_kernel_tiny() -> None:
     assert rel < 1e-2, rel
 
 
+@pytest.mark.parametrize("tune", ["default", "safe", "safe64"])
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-def test_fla_kernel_gradients_match() -> None:
+def test_fla_kernel_gradients_match(tune: str, monkeypatch) -> None:
     """The *backward* of the FLA kernel must match the stock kernel.
 
     The forward-only check above (and the tiny model) can pass while the
     time-mix backward is broken, so gradients through r/k/v/a/b are compared
-    directly.
+    directly for every production tune mode.
     """
 
     _require_fla_cp()
+    monkeypatch.setenv("RWKV_FLA_TUNE", tune)
+    from src import sp_fla
     from src.model import RWKV7_CLAMPW_CUDA
     from fla.ops.rwkv7 import chunk_rwkv7
-    from src.sp_fla import W_SCALE
+    W_SCALE = sp_fla.W_SCALE
 
     dev = torch.device("cuda", torch.cuda.current_device())
     torch.cuda.set_device(dev)
@@ -135,6 +196,7 @@ def test_fla_kernel_gradients_match() -> None:
                 a=-kk, b=kk * ins["a"].view(1, T, H, K),
                 w=W_SCALE * torch.sigmoid(ins["w"].view(1, T, H, K)),
                 output_final_state=False,
+                **sp_fla.fla_tune_kwargs(),
             )
             y = out.reshape(1, T, C)
         else:
@@ -143,11 +205,16 @@ def test_fla_kernel_gradients_match() -> None:
                 -kk.view(1, T, C), (kk * ins["a"].view(1, T, H, K)).view(1, T, C),
             )
         (y.float() * dy.float()).sum().backward()
-        return {k: t.grad.float().norm().item() for k, t in ins.items()}
+        return {k: t.grad.detach().float() for k, t in ins.items()}
 
     stock, fla = grads(False), grads(True)
     for name in base:
-        assert fla[name] == pytest.approx(stock[name], rel=1e-3), (name, stock[name], fla[name])
+        s, f = stock[name], fla[name]
+        assert f.norm().item() == pytest.approx(s.norm().item(), rel=1e-3), (name, s.norm(), f.norm())
+        rel_l2 = (f - s).norm().item() / s.norm().item()
+        cosine = torch.nn.functional.cosine_similarity(s.flatten(), f.flatten(), dim=0).item()
+        assert rel_l2 < 1e-2, (name, rel_l2)
+        assert cosine > 0.9999, (name, cosine)
 
 
 def _run(cmd, env_extra=None):
@@ -186,6 +253,14 @@ def test_fla_path_matches_reference_smoke() -> None:
     assert reference.returncode == 0, reference.stderr[-4000:]
     ref_loss = _loss_of(reference.stdout)
 
+    # Isolate CP from the kernel change: single-process FLA (no CP) must also
+    # agree with the two-rank FLA+CP run on the same tiny model and gradient.
+    single_fla = _run([
+        sys.executable, "scripts/sp_train.py", "--sp", "1", "--tmix", "fla", *common,
+    ])
+    assert single_fla.returncode == 0, single_fla.stderr[-4000:]
+    single_fla_loss = _loss_of(single_fla.stdout)
+
     parallel = _run([
         sys.executable, "-m", "torch.distributed.run", "--standalone",
         "--nproc_per_node", "2", "--master_port", "29602",
@@ -195,3 +270,4 @@ def test_fla_path_matches_reference_smoke() -> None:
     sp_loss = _loss_of(parallel.stdout)
 
     assert sp_loss == pytest.approx(ref_loss, rel=1e-3), (ref_loss, sp_loss)
+    assert sp_loss == pytest.approx(single_fla_loss, rel=1e-3), (single_fla_loss, sp_loss)

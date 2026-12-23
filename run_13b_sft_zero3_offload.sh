@@ -46,8 +46,9 @@ PROJ_DIR="${PROJ_DIR:-/mnt/data/Codes/RWKV/RWKV-LM-V7-12B-train/outs/13b-sft-zer
 #
 # SFT schedule.
 #
-# EPOCH_STEPS is optimizer steps per SFT epoch. If each packed document is one sample, a common starting point is:
-#   ceil(num_documents / (NUM_NODES * GPU_PER_NODE * MICRO_BSZ * ACCUMULATE_GRAD_BATCHES))
+# EPOCH_STEPS is optimizer steps per SFT epoch. If each packed document is one sample
+# (SP ranks share a document and split its tokens), a common starting point is:
+#   ceil(num_documents / ((NUM_NODES * GPU_PER_NODE / SP_SIZE) * MICRO_BSZ * ACCUMULATE_GRAD_BATCHES))
 # If EPOCH_STEPS * effective_bsz is larger than the document count, the SFT dataset wraps around deterministically.
 #
 # Set SFT_ONE_PASS=1 when you want train.py to compute that one-pass schedule automatically from DATA_FILE.idx.
@@ -127,6 +128,20 @@ EXTRA_ARGS=()
 if [[ -n "${SFT_MASK_FILE:-}" ]]; then
   EXTRA_ARGS+=(--sft_mask_file "$SFT_MASK_FILE")
 fi
+FP8_ARGS=()
+if [[ "${FP8:-0}" == "1" ]]; then
+  FP8_ARGS+=(--fp8 --fp8_scope "${FP8_SCOPE:-all}" --fp8_backward "${FP8_BACKWARD:-1}")
+fi
+FREEZE_ARGS=()
+if [[ "${FREEZE_EMB:-0}" == "1" ]]; then
+  FREEZE_ARGS+=(--freeze_emb)
+fi
+if [[ "${FREEZE_HEAD:-0}" == "1" ]]; then
+  FREEZE_ARGS+=(--freeze_head)
+fi
+if [[ "${FREEZE_EMBEDDINGS:-0}" == "1" ]]; then
+  FREEZE_ARGS+=(--freeze_embeddings)
+fi
 
 "$PYTHON_BIN" train.py --load_model "$LOAD_MODEL" --wandb "${WANDB_PROJECT:-}" --proj_dir "$PROJ_DIR" --my_testing "$MODEL_TYPE" \
  --ctx_len "$CTX_LEN" --train_stage 0 --epoch_steps "$EPOCH_STEPS" --epoch_count "$EPOCH_COUNT" --epoch_begin "${EPOCH_BEGIN:-0}" \
@@ -145,4 +160,4 @@ fi
  --ds_stage3_prefetch_bucket_size "$DS_STAGE3_PREFETCH_BUCKET_SIZE" --ds_stage3_max_live_parameters "$DS_STAGE3_MAX_LIVE_PARAMETERS" \
  --master_port "$MASTER_PORT" \
  --d_decay_lora "$D_DECAY_LORA" --d_aaa_lora "$D_AAA_LORA" --d_mv_lora "$D_MV_LORA" --d_gate_lora "$D_GATE_LORA" \
- "${EXTRA_ARGS[@]}"
+ "${EXTRA_ARGS[@]}" "${FP8_ARGS[@]}" "${FREEZE_ARGS[@]}"

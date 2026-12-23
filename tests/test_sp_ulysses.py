@@ -93,6 +93,15 @@ def test_roundtrip_returns_original_chunks(world: int) -> None:
         assert torch.equal(back[rank], chunks[rank])
 
 
+def test_tmix_rejects_heads_not_divisible_by_sp_before_model_import() -> None:
+    from types import SimpleNamespace
+
+    att = SimpleNamespace(n_head=4, head_size=64)
+    x = torch.empty((1, 8, 256))
+    with pytest.raises(ValueError, match="n_head=4 must be divisible by sp_size=3"):
+        sp_ulysses.tmix_forward_ulysses(att, x, torch.empty_like(x), 0, 3, None, 0)
+
+
 def test_validate_grid_accepts_any_factorisation() -> None:
     # 8 GPUs: every sp x dp split of the world is a legal grid
     assert sp_ulysses.validate_grid(8, 1) == (1, 8)

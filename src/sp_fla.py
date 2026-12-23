@@ -18,14 +18,17 @@ Numeric mapping to this repo's ``RWKV7_CLAMPW_CUDA`` (validated to ~1 bf16 ULP):
 Note the repo kernel takes the *raw* w logits (it applies the soft clamp itself),
 while FLA wants the log decay.
 
-Numerics: on real-weight layer inputs the kernel is faithful to an fp32 naive
-reference (forward 2-4e-3, gradients within 0.07%) and matches the repo kernel to
-the same order, for every RWKV_FLA_TUNE mode.  The *model-level* gradient norm
+Numerics: on real-weight layer inputs the non-CP kernel was measured against an
+fp32 naive reference (forward 2-4e-3, gradients within 0.07%) and matched the
+repo kernel to the same order.  The checked-in kernel-gradient test does not
+cover CP or enable ``fla_tune_kwargs()``, so it is not evidence for the
+production safe-gate/CP path.  The *model-level* gradient norm
 can still differ by a fraction of a percent to ~2x for some sequences: that is
 amplification through 61 ill-conditioned delta-rule layers (the recurrence state
-reaches O(1e2)), not an implementation error - so a run must not be switched
-between kernels mid-way.  Default SP path remains `RWKV_SP_MODE=ulysses` (repo
-kernel) for exact reproducibility; use this one for speed.
+reaches O(1e2)); this is consistent with the observations, but has not been
+proven as the sole cause.  A run must not be switched between kernels mid-way.
+The default SP path is FLA (`RWKV_SP_MODE=fla`); set `RWKV_SP_MODE=ulysses`
+explicitly when exact stock-kernel reproducibility matters.
 
 The training env now ships a recent ``fla`` (0.6.1, installed from
 https://github.com/fla-org/flash-linear-attention with the ``fla.models`` import
@@ -36,18 +39,9 @@ made optional so it works with the pinned transformers 4.x).  Set
 from __future__ import annotations
 
 import os
-import sys
 
 import torch
 
-from .model import (
-    _CmixLayerV2Fn,
-    tmix_a_gate_bf16,
-    tmix_kk_pre_bf16_v5,
-    tmix_lnx_rkvres_xg_bf16_v1,
-    tmix_mix6_bf16_v5,
-    tmix_vres_gate_bf16_v1,
-)
 from .sp_ulysses import _shifted_mix6, boundary_prev
 
 W_SCALE = -0.6065306597  # -exp(-0.5), same constant as the CUDA kernel
@@ -56,11 +50,11 @@ _CP_CONTEXT_CACHE: dict = {}
 
 
 def _ensure_fla_importable() -> None:
-    """Optional override: ``RWKV_FLA_PATH`` prepends a different fla checkout."""
+    """Apply the optional ``RWKV_FLA_PATH`` override before importing FLA."""
 
-    path = os.environ.get("RWKV_FLA_PATH", "")
-    if path and os.path.isdir(path) and path not in sys.path:
-        sys.path.insert(0, path)
+    from .sp_config import configure_fla_path
+
+    configure_fla_path()
 
 
 # The gate here is the *log* decay: log_w = W_SCALE * sigmoid(w_raw), so it always
@@ -78,8 +72,9 @@ def fla_tune_kwargs() -> dict:
                  measured 1.86x vs 1.49x without it at T=32768/H=64, with the
                  same forward drift and kernel gradients matching the stock
                  kernel (tests/test_sp_fla.py, run with this default)
-    ``safe64`` - same, plus a 64-token chunk with the bound that licenses it
-                 (no extra gain measured, kept for experiments)
+    ``safe64`` - same, plus a requested 64-token chunk with the bound that
+                 licenses it (no extra gain measured, kept for experiments).
+                 FLA falls back to chunk_size=16 on Triton < 3.4.
     """
 
     tune = os.environ.get("RWKV_FLA_TUNE", "safe").strip().lower()
@@ -103,7 +98,7 @@ def get_chunk_rwkv7():
 def build_cp_context(total_tokens: int, group, device) -> object:
     """One CP context per (total length, group); FLA only needs the boundaries."""
 
-    key = (int(total_tokens), id(group))
+    key = (int(total_tokens), id(group), str(torch.device(device)))
     if key not in _CP_CONTEXT_CACHE:
         _ensure_fla_importable()
         from fla.ops.cp import build_cp_context as _build
@@ -120,6 +115,13 @@ def tmix_forward_fla(att, x, v_first, prev, cp_ctx):
     H, N = att.n_head, att.head_size
     if Tl % 64 != 0:
         raise ValueError(f"local token count {Tl} must be a multiple of 64 for the FLA chunk kernel")
+
+    from .model import (
+        tmix_a_gate_bf16,
+        tmix_kk_pre_bf16_v5,
+        tmix_lnx_rkvres_xg_bf16_v1,
+        tmix_vres_gate_bf16_v1,
+    )
 
     xr, xw, xk, xv, xa, xg = _shifted_mix6(att, x, prev)
     r = att.receptance(xr)
@@ -159,6 +161,8 @@ def tmix_forward_fla(att, x, v_first, prev, cp_ctx):
 
 
 def block_forward_fla(block, x, v_first, rank, world, base, total_tokens, cp_ctx):
+    from .fp8 import apply_cmix
+
     if block.layer_id == 0:
         x = block.ln0(x)
 
@@ -170,7 +174,7 @@ def block_forward_fla(block, x, v_first, rank, world, base, total_tokens, cp_ctx
     ln2x = block.ln2(x)
     prev_ffn = boundary_prev(ln2x[:, -1:, :], rank, world, base).to(ln2x.dtype)
     x_wide = torch.cat((prev_ffn, ln2x), dim=1)
-    ffn_out = _CmixLayerV2Fn.apply(x_wide, block.ffn.x_k.view(-1), block.ffn.key.weight, block.ffn.value.weight)
+    ffn_out = apply_cmix(block.ffn, x_wide)
     x = x + ffn_out[:, 1:]
     return x, v_first
 
@@ -179,6 +183,11 @@ def features_forward_fla(model, idx, rank, world, group, base=0, use_grad_cp=Tru
     """Model body for one token chunk with FLA chunked + CP time mixing."""
 
     args = model.args
+    if world > 1 and idx.shape[0] != 1:
+        raise ValueError(
+            "FLA context parallelism requires micro_bsz=1 "
+            f"(idx.shape[0]={idx.shape[0]}); use micro_bsz=1 for SP+FLA"
+        )
     x = model.emb(idx)
     v_first = torch.empty_like(x)
     total_tokens = idx.shape[1] * world

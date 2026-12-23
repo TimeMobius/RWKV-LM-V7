@@ -8,6 +8,10 @@ import sys
 import re
 
 from src.sft_split import compute_sft_tail_eval_count
+from src.distill_model import (
+    DEFAULT_DISTILL_MODEL_DIR, apply_distill_profile, materialize_meta_model,
+    prepare_distill_state_dict,
+)
 
 logging.basicConfig(level=logging.INFO)
 
@@ -134,10 +138,39 @@ def normalize_accumulate_grad_batches(args):
     return value
 
 
+def get_data_parallel_sample_batch(args):
+    """Independent documents in one micro-batch, accounting for SP duplication.
+
+    ``real_bsz = world_size * micro_bsz`` counts every rank. With sequence
+    parallelism, however, all ranks in one SP group read the same documents
+    (different token slices), so only ``dp_world = world_size / sp_world``
+    groups contribute distinct documents. The loss/gradient normalization
+    still uses the full world size; this helper is only for data scheduling.
+    """
+
+    if args.data_type != "sft_binidx":
+        return args.real_bsz
+    sp_size = int(getattr(args, "sp_size", 1) or 1)
+    if sp_size < 1:
+        raise ValueError(f"sp_size must be >= 1, got {sp_size}")
+    micro_bsz = int(args.micro_bsz)
+    if micro_bsz <= 0 or args.real_bsz % micro_bsz != 0:
+        raise ValueError(
+            f"real_bsz={args.real_bsz} must be a positive multiple of micro_bsz={micro_bsz}"
+        )
+    world_size = args.real_bsz // micro_bsz
+    if world_size % sp_size != 0:
+        raise ValueError(
+            f"sp_size={sp_size} must divide world_size={world_size} "
+            "(world_size = sp_size * dp_size)"
+        )
+    return (world_size // sp_size) * micro_bsz
+
+
 def configure_batch_sizes(args):
     accumulation = normalize_accumulate_grad_batches(args)
     if args.data_type == "sft_binidx":
-        args.effective_bsz = args.real_bsz * accumulation
+        args.effective_bsz = get_data_parallel_sample_batch(args) * accumulation
     else:
         args.effective_bsz = args.real_bsz
 
@@ -145,7 +178,9 @@ def configure_batch_sizes(args):
 def configure_samples_per_epoch(args):
     accumulation = normalize_accumulate_grad_batches(args)
     if args.data_type == "sft_binidx":
-        args.samples_per_epoch = args.epoch_steps * args.real_bsz * accumulation
+        args.samples_per_epoch = (
+            args.epoch_steps * get_data_parallel_sample_batch(args) * accumulation
+        )
     else:
         args.samples_per_epoch = args.epoch_steps * args.real_bsz
 
@@ -301,7 +336,7 @@ if __name__ == "__main__":  # pragma: no cover
     parser.add_argument("--data_file", default="", type=str)
     parser.add_argument("--data_type", default="utf-8", type=str)
     parser.add_argument("--sft_mask_file", default="", type=str)
-    parser.add_argument("--sft_pad_token_id", default=65532, type=int)
+    parser.add_argument("--sft_pad_token_id", default=None, type=int)
     parser.add_argument("--sft_eval_tail_ratio", default=0.0, type=float)  # SFT only: reserve tail ratio for held-out eval
     parser.add_argument("--sft_eval_tail_docs", default=0, type=int)  # SFT only: reserve exact tail docs for held-out eval
     parser.add_argument("--sft_eval_include_in_train", default=0, type=int)  # 1 means eval tail is also used by train
@@ -311,7 +346,7 @@ if __name__ == "__main__":  # pragma: no cover
     parser.add_argument("--sft_train_shuffle_seed", default=1234, type=int)  # SFT only: seed for train doc permutation
     parser.add_argument("--vocab_size", default=0, type=int)  # vocab_size = 0 means auto (for char-level LM and .txt data)
 
-    parser.add_argument("--ctx_len", default=1024, type=int)
+    parser.add_argument("--ctx_len", default=None, type=int)
     parser.add_argument("--epoch_steps", default=1000, type=int)  # a mini "epoch" has [epoch_steps] steps
     parser.add_argument("--epoch_count", default=500, type=int)  # train for this many "epochs". will continue afterwards with lr = lr_final
     parser.add_argument("--sft_one_pass", default=0, type=int)  # SFT only: auto epoch_steps=ceil(num_docs/effective_bsz), epoch_count=1
@@ -338,6 +373,12 @@ if __name__ == "__main__":  # pragma: no cover
     parser.add_argument("--beta2", default=0.99, type=float)
     parser.add_argument("--adam_eps", default=1e-18, type=float)
     parser.add_argument("--grad_cp", default=0, type=int)  # gradient checkpt: saves VRAM, but slower
+    parser.add_argument("--fp8", action="store_true", default=False,
+                        help="Use native PyTorch E4M3 FP8 GEMMs for selected dense linears (Hopper+).")
+    parser.add_argument("--fp8_scope", choices=("ffn", "all"), default="ffn",
+                        help="FP8 linears: ffn=CMix only (default), all=also TMix dense projections.")
+    parser.add_argument("--fp8_backward", type=int, default=1,
+                        help="1=FP8 both backward GEMMs, 0=only the forward GEMM is FP8.")
     parser.add_argument("--weight_decay", default=0, type=float) # try 0.1
     parser.add_argument("--grad_clip", default=1.0, type=float) # reduce it to 0.7 / 0.5 / 0.3 / 0.2 for problematic samples
 
@@ -366,9 +407,43 @@ if __name__ == "__main__":  # pragma: no cover
     parser.add_argument("--dp_size", default=0, type=int,
                         help="optional explicit data-parallel size; validated against sp_size*world at runtime")
     parser.add_argument("--my_exit_tokens", default=0, type=int)
+    parser.add_argument(
+        "--distill",
+        nargs="?",
+        const=DEFAULT_DISTILL_MODEL_DIR,
+        default=os.environ.get("RWKV_DISTILL_MODEL_DIR") or None,
+        metavar="MODEL_DIR",
+        help=(
+            "Use the exported 28B Qwen4-RWKV SFT profile from rwkv_config.json "
+            "(architecture/vocab/context/pad/weights). Optional path defaults "
+            f"to {DEFAULT_DISTILL_MODEL_DIR}; omit the flag for the legacy model."
+        ),
+    )
+
+    parser.add_argument(
+        "--freeze_emb", "--freeze_embedding", dest="freeze_emb", action="store_true",
+        help="Freeze the input token embedding (emb.weight); excluded from the optimizer.",
+    )
+    parser.add_argument(
+        "--freeze_head", "--freeze_lm_head", dest="freeze_head", action="store_true",
+        help="Freeze the output lm_head (head.weight); excluded from the optimizer.",
+    )
+    parser.add_argument(
+        "--freeze_embeddings", action="store_true",
+        help="Freeze both input token embedding and output lm_head.",
+    )
 
     parser = Trainer.add_argparse_args(parser)
     args = parser.parse_args()
+    if args.freeze_embeddings:
+        args.freeze_emb = True
+        args.freeze_head = True
+    _distill_config = apply_distill_profile(args)
+    if args.ctx_len is None:
+        args.ctx_len = 1024
+    if args.sft_pad_token_id is None:
+        args.sft_pad_token_id = 65532
+    args.model_profile = "distill28b_qwen4" if _distill_config is not None else "legacy13b"
 
     # Sequence/data parallelism grid: world_size = sp_size * dp_size.  The model
     # and the dataset both read RWKV_SP_SIZE, so publish it before anything is
@@ -377,6 +452,8 @@ if __name__ == "__main__":  # pragma: no cover
         raise SystemExit(f"--sp_size must be >= 1, got {args.sp_size}")
     os.environ["RWKV_SP_SIZE"] = str(args.sp_size)
     os.environ["RWKV_DP_SIZE"] = str(args.dp_size)
+    if int(getattr(args, "fp8_backward", 1)) not in (0, 1):
+        raise SystemExit(f"--fp8_backward must be 0 or 1, got {args.fp8_backward}")
     if args.sp_size > 1 and int(os.environ.get("RWKV_JIT_ON", "1")) == 1:
         # the sequence-parallel path is plain Python (it bypasses the scripted
         # block forwards), so JIT tracing would only get in the way
@@ -576,6 +653,8 @@ if __name__ == "__main__":  # pragma: no cover
         os.environ["RWKV_JIT_ON"] = "0" # somehow incompatible
     if int(getattr(args, "sp_size", 1) or 1) > 1:
         os.environ["RWKV_JIT_ON"] = "0" # the SP path is plain Python
+    if getattr(args, "fp8", False):
+        os.environ["RWKV_JIT_ON"] = "0" # FP8Linear uses a custom autograd Function
 
     torch.backends.cudnn.benchmark = True
     torch.backends.cudnn.enabled = True
@@ -626,20 +705,28 @@ if __name__ == "__main__":  # pragma: no cover
         )
     args.vocab_size = train_data.vocab_size
 
+    from src.sp_config import configure_fla_path, fla_runtime_info, resolve_time_mix
+
+    # Must run before any FLA import (including resolver's availability probe).
+    configure_fla_path()
     from src.model import RWKV
-    model = RWKV(args)
+    if getattr(args, "distill_model_dir", ""):
+        # Construct the 28B model on meta and materialize directly in bf16;
+        # a full fp32 CPU copy (112 GB per rank) would exhaust host RAM before
+        # DeepSpeed can shard/offload it.
+        with torch.device("meta"):
+            model = RWKV(args)
+        materialize_meta_model(model, device="cpu", dtype=torch.bfloat16)
+    else:
+        model = RWKV(args)
 
     _sp_world = int(os.environ.get("RWKV_SP_SIZE", "1") or 1)
-    from src.sp_config import resolve_time_mix
-
     _mix_path, _mix_reason = resolve_time_mix(_sp_world)
     rank_zero_info(
         f"########## time-mix path: {_mix_path} (sp_world={_sp_world}; {_mix_reason}) ##########"
     )
     if _mix_path in ("fla-sp", "fla-dp"):
-        _fla_path = os.environ.get("RWKV_FLA_PATH", "")
-        if _fla_path and os.path.isdir(_fla_path) and _fla_path not in sys.path:
-            sys.path.insert(0, _fla_path)
+        rank_zero_info(f"########## time-mix runtime: {fla_runtime_info()} ##########")
         from src import sp_fla
 
         sp_fla.install(model)
@@ -708,7 +795,17 @@ if __name__ == "__main__":  # pragma: no cover
                 for k in model.state_dict():
                     if k not in load_keys:
                         load_dict[k] = model.state_dict()[k]
+            if getattr(args, "distill_model_dir", "") and not args.resume_ckpt_path:
+                load_dict = prepare_distill_state_dict(load_dict, getattr(args, "distill_config", None))
             model.load_state_dict(load_dict)
+
+    if args.freeze_emb or args.freeze_head:
+        from src.model import freeze_model_embedding_and_head
+
+        frozen = freeze_model_embedding_and_head(
+            model, emb=args.freeze_emb, head=args.freeze_head
+        )
+        rank_zero_info(f"########## Frozen parameters: {frozen} ##########")
 
     trainer = Trainer.from_argparse_args(
         args,

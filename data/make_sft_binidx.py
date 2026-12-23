@@ -10,6 +10,9 @@ from pathlib import Path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from src.sft_binidx import build_binidx_dataset  # noqa: E402
+from src.distill_model import (
+    DEFAULT_DISTILL_MODEL_DIR, load_distill_config, resolve_distill_model_dir,
+)  # noqa: E402
 
 
 class ProgressBar:
@@ -149,12 +152,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--current-location", type=str, default=None)
     parser.add_argument("--add-generation-prompt", action="store_true", default=False)
     parser.add_argument("--enable-thinking", action="store_true", default=False)
+    parser.add_argument(
+        "--distill",
+        nargs="?",
+        const=DEFAULT_DISTILL_MODEL_DIR,
+        default=os.environ.get("RWKV_DISTILL_MODEL_DIR") or None,
+        metavar="MODEL_DIR",
+        help=(
+            "Use the exported 28B Qwen4-RWKV model's Fast tokenizer and chat "
+            "template. Optional argument selects the model directory; a bare "
+            f"--distill uses {DEFAULT_DISTILL_MODEL_DIR}."
+        ),
+    )
     return parser
 
 
 def main(argv=None):
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+
+    distill_dir = resolve_distill_model_dir(args.distill)
+    if distill_dir is not None:
+        distill_config = load_distill_config(distill_dir)
+        os.environ["RWKV_SFT_DISTILL_MODEL_DIR"] = str(distill_dir)
+        args.distill = str(distill_dir)
+        if args.chat_template == "data/SFT/sample/chat_template_gateway_compat.jinja":
+            args.chat_template = str(distill_dir / "chat_template.jinja")
+        if args.vocab == "rwkv_vocab_v20260603.txt":
+            args.vocab = str(distill_dir / "tokenizer.json")
+        if args.ctx_len is None:
+            args.ctx_len = int(distill_config["training_sequence_length"])
 
     if args.pack and args.pad:
         parser.error("--pack and --pad are mutually exclusive.")

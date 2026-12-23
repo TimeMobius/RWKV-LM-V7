@@ -108,10 +108,12 @@ def tmix_forward(self, x, v_first, state_in=None, prev=None):
 def cmix_forward(self, x, prev=None):
     """``RWKV_CMix_x070.forward`` with sequence-parallel context."""
 
+    from .fp8 import apply_cmix
+
     if prev is None:
-        return _CmixLayerV2Fn.apply(x, self.x_k.view(-1), self.key.weight, self.value.weight)
+        return apply_cmix(self, x)
     x_wide = _prepend(x, prev)
-    out = _CmixLayerV2Fn.apply(x_wide, self.x_k.view(-1), self.key.weight, self.value.weight)
+    out = apply_cmix(self, x_wide)
     return out[:, 1:]
 
 

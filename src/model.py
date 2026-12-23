@@ -11,6 +11,8 @@ import pytorch_lightning as pl
 from pytorch_lightning.utilities import rank_zero_info, rank_zero_only
 from pytorch_lightning.strategies import DeepSpeedStrategy
 from .sft_loss import masked_cross_entropy, masked_head_cross_entropy
+from .fp8 import FP8Linear, apply_cmix, configure_fp8
+from .freeze import build_optimizer_param_groups, freeze_model_embedding_and_head
 if importlib.util.find_spec('deepspeed'):
     import deepspeed
     from deepspeed.ops.adam import DeepSpeedCPUAdam, FusedAdam
@@ -642,10 +644,15 @@ class RWKV_Tmix_x070(MyModule):
             self.r_k = nn.Parameter(torch.zeros(H,N)-0.04)
 
             self.time_shift = nn.ZeroPad2d((0, 0, 1, -1))
-            self.receptance = nn.Linear(C, C, bias=False)
-            self.key = nn.Linear(C, C, bias=False)
-            self.value = nn.Linear(C, C, bias=False)
-            self.output = nn.Linear(C, C, bias=False)
+            linear_cls = (
+                FP8Linear
+                if getattr(args, "fp8", False) and getattr(args, "fp8_scope", "ffn") == "all"
+                else nn.Linear
+            )
+            self.receptance = linear_cls(C, C, bias=False)
+            self.key = linear_cls(C, C, bias=False)
+            self.value = linear_cls(C, C, bias=False)
+            self.output = linear_cls(C, C, bias=False)
             self.ln_x = nn.GroupNorm(H, C, eps=64e-5) # !!! notice eps value !!!
 
             self.receptance.weight.data.uniform_(-0.5/(C**0.5), 0.5/(C**0.5))
@@ -789,14 +796,24 @@ class RWKV_CMix_x070(nn.Module): # fast CUDA version
                 ddd[0, 0, i] = i / args.n_embd
             self.x_k = nn.Parameter(1.0 - torch.pow(ddd, ratio_1_to_almost0**4))
 
-        self.key = nn.Linear(args.n_embd, args.n_embd * 4, bias=False)
-        self.value = nn.Linear(args.n_embd * 4, args.n_embd, bias=False)
+        cmix_linear_cls = (
+            FP8Linear
+            if getattr(args, "fp8", False)
+            and getattr(args, "fp8_scope", "ffn") in ("ffn", "all")
+            else nn.Linear
+        )
+        # Legacy checkpoints use 4*C; the exported 28B profile sets its actual
+        # ffn_hidden_size (17408) via cmix_hidden_size because that CMix width
+        # is not 4*hidden_size.
+        cmix_hidden = int(getattr(args, "cmix_hidden_size", args.n_embd * 4))
+        self.key = cmix_linear_cls(args.n_embd, cmix_hidden, bias=False)
+        self.value = cmix_linear_cls(cmix_hidden, args.n_embd, bias=False)
 
         self.key.weight.data.uniform_(-0.5/(args.n_embd**0.5), 0.5/(args.n_embd**0.5))
         self.value.weight.data.zero_()
 
     def forward(self, x):
-        return _CmixLayerV2Fn.apply(x, self.x_k.view(-1), self.key.weight, self.value.weight)
+        return apply_cmix(self, x)
 
 ########################################################################################################
 # The RWKV Model with our blocks
@@ -848,6 +865,9 @@ class RWKV(pl.LightningModule):
     def __init__(self, args):
         super().__init__()
         self.args = args
+        configure_fp8(backward=bool(getattr(args, "fp8_backward", 1)))
+        if getattr(args, "fp8", False) and getattr(args, "fp8_scope", "ffn") not in ("ffn", "all"):
+            raise ValueError(f"unknown fp8_scope={getattr(args, 'fp8_scope', None)!r}; expected 'ffn' or 'all'")
         if not hasattr(args, 'dim_att'):
             args.dim_att = args.n_embd
         if not hasattr(args, 'dim_ffn'):
@@ -869,43 +889,24 @@ class RWKV(pl.LightningModule):
 
     def configure_optimizers(self):
         args = self.args
-
-        lr_decay = set()
-        lr_1x = set()
-        lr_2x = set()
-        for n, p in self.named_parameters():
-            if ("att.w0" in n):
-                lr_2x.add(n)
-            elif (len(p.squeeze().shape) >= 2) and (args.weight_decay > 0) and (".weight" in n):
-                lr_decay.add(n)
-            else:
-                lr_1x.add(n)
-
-        lr_decay = sorted(list(lr_decay))
-        lr_1x = sorted(list(lr_1x))
-        lr_2x = sorted(list(lr_2x))
+        optim_groups, lr_decay, lr_1x, lr_2x = build_optimizer_param_groups(self, args)
 
         if self.trainer.is_global_zero:
             print('decay', lr_decay, '\n')
             print('1x', lr_1x, '\n')
             print('2x', lr_2x, '\n')
 
-        param_dict = {n: p for n, p in self.named_parameters()}
-
-        optim_groups = [
-            {"params": [param_dict[n] for n in lr_1x], "weight_decay": 0.0, "my_lr_scale": 1.0},
-            {"params": [param_dict[n] for n in lr_2x], "weight_decay": 0.0, "my_lr_scale": 2.0},
-        ]
+        if not any(group["params"] for group in optim_groups):
+            raise ValueError("All model parameters are frozen; nothing to optimize.")
 
         if args.weight_decay > 0:
-            optim_groups += [{"params": [param_dict[n] for n in lr_decay], "weight_decay": args.weight_decay, "my_lr_scale": 1.0}]
             if self.deepspeed_offload:
                 return DeepSpeedCPUAdam(optim_groups, lr=self.args.lr_init, betas=self.args.betas, eps=self.args.adam_eps, bias_correction=True, adamw_mode=True, amsgrad=False)
             return FusedAdam(optim_groups, lr=self.args.lr_init, betas=self.args.betas, eps=self.args.adam_eps, bias_correction=True, adam_w_mode=True, amsgrad=False)
         else:
             if self.deepspeed_offload:
                 return DeepSpeedCPUAdam(optim_groups, lr=self.args.lr_init, betas=self.args.betas, eps=self.args.adam_eps, bias_correction=True, adamw_mode=False, weight_decay=0, amsgrad=False)
-            return FusedAdam(optim_groups, lr=self.args.lr_init, betas=self.args.betas, eps=self.args.adam_eps, bias_correction=True, adam_w_mode=False, weight_decay=0, amsgrad=False)
+            return FusedAdam(optim_groups, lr=self.args.lr_init, betas=self.args.betas, eps=self.args.adam_eps, bias_correction=True, adam_w_mode=False, amsgrad=False)
 
     @property
     def deepspeed_offload(self) -> bool:
