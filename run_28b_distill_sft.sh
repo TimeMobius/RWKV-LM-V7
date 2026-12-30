@@ -20,6 +20,7 @@ SFT_TRAIN_SHUFFLE="${SFT_TRAIN_SHUFFLE:-1}"
 SFT_TRAIN_SHUFFLE_SEED="${SFT_TRAIN_SHUFFLE_SEED:-1234}"
 EPOCH_SAVE="${EPOCH_SAVE:-1}"
 SAVE_EVERY_N_STEPS="${SAVE_EVERY_N_STEPS:-0}"
+SAVE_AT_STEP="${SAVE_AT_STEP:-0}"
 KEEP_LAST_N_CHECKPOINTS="${KEEP_LAST_N_CHECKPOINTS:-3}"
 
 MICRO_BSZ="${MICRO_BSZ:-1}"
@@ -113,7 +114,7 @@ fi
  --num_nodes "$N_NODE" --sp_size "$SP_SIZE" --dp_size "$DP_SIZE" --micro_bsz "$MICRO_BSZ" --accumulate_grad_batches "$ACCUMULATE_GRAD_BATCHES" \
  --kernel "$KERNEL" --lr_init "$LR_INIT" --lr_final "$LR_FINAL" --lr_wsd_decay_iters "$LR_WSD_DECAY_ITERS" --lr_wsd_decay_style "$LR_WSD_DECAY_STYLE" \
  --warmup_steps "$WARMUP_STEPS" --beta1 "$BETA1" --beta2 "$BETA2" --adam_eps "$ADAM_EPS" \
- --weight_decay "$WEIGHT_DECAY" --grad_clip "$GRAD_CLIP" --epoch_save "$EPOCH_SAVE" --save_every_n_steps "$SAVE_EVERY_N_STEPS" --keep_last_n_checkpoints "$KEEP_LAST_N_CHECKPOINTS" \
+ --weight_decay "$WEIGHT_DECAY" --grad_clip "$GRAD_CLIP" --epoch_save "$EPOCH_SAVE" --save_every_n_steps "$SAVE_EVERY_N_STEPS" --save_at_step "$SAVE_AT_STEP" --keep_last_n_checkpoints "$KEEP_LAST_N_CHECKPOINTS" \
  --head_size 64 --head_chunk "$HEAD_CHUNK" \
  --accelerator gpu --devices "$GPU_PER_NODE" --precision bf16 --strategy "$STRATEGY" --grad_cp "$GRAD_CP" --enable_progress_bar True \
  --ds_bucket_mb "$DS_BUCKET_MB" --ds_offload_pin_memory "$DS_OFFLOAD_PIN_MEMORY" --ds_stage3_param_persistence_threshold "$DS_STAGE3_PARAM_PERSISTENCE_THRESHOLD" \

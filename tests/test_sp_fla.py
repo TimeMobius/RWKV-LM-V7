@@ -103,6 +103,27 @@ def test_fla_cp_rejects_batch_gt_one_before_model_forward() -> None:
         )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_fla_safe_gate_inverse_avoids_fp16_cancellation() -> None:
+    """Negative triangular terms need accurate cancellation in the WY inverse."""
+
+    _require_fla_cp()
+    from src import sp_fla
+
+    sp_fla.get_chunk_rwkv7()
+    from fla.ops.generalized_delta_rule.dplr import wy_fast_fwd
+
+    matrix = torch.full((16, 16), -0.99, device="cuda", dtype=torch.float32).tril(-1)
+    triangular = matrix.reshape(1, 16, 1, 16).contiguous()
+    inverse = torch.empty_like(triangular)
+    wy_fast_fwd.prepare_wy_repr_fwd_kernel_safe[(1, 1)](
+        A_ab=triangular, A_ab_inv=inverse, cu_seqlens=None,
+        chunk_indices=None, T=16, H=1, BT=16, BC=16,
+    )
+    reference = torch.linalg.inv(torch.eye(16, device="cuda", dtype=torch.float64) - matrix.double())
+    torch.testing.assert_close(inverse.reshape(16, 16).double(), reference, rtol=1e-5, atol=1e-6)
+
+
 @pytest.mark.parametrize("tune", ["default", "safe", "safe64"])
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_fla_matches_stock_kernel_tiny(tune: str, monkeypatch) -> None:
@@ -112,7 +133,7 @@ def test_fla_matches_stock_kernel_tiny(tune: str, monkeypatch) -> None:
     monkeypatch.setenv("RWKV_FLA_TUNE", tune)
     from src import sp_fla
     from src.model import RWKV7_CLAMPW_CUDA
-    from fla.ops.rwkv7 import chunk_rwkv7
+    chunk_rwkv7 = sp_fla.get_chunk_rwkv7()
 
     torch.cuda.set_device(torch.cuda.current_device())
     dev = torch.device("cuda", torch.cuda.current_device())
@@ -168,7 +189,7 @@ def test_fla_kernel_gradients_match(tune: str, monkeypatch) -> None:
     monkeypatch.setenv("RWKV_FLA_TUNE", tune)
     from src import sp_fla
     from src.model import RWKV7_CLAMPW_CUDA
-    from fla.ops.rwkv7 import chunk_rwkv7
+    chunk_rwkv7 = sp_fla.get_chunk_rwkv7()
     W_SCALE = sp_fla.W_SCALE
 
     dev = torch.device("cuda", torch.cuda.current_device())

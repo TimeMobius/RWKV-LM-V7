@@ -5,6 +5,11 @@ data/*
 !data/make_data.py
 !data/tokenizer/
 !data/tokenizer/**
+!data/SFT/
+data/SFT/*
+!data/SFT/sample/
+data/SFT/sample/*
+!data/SFT/sample/chat_template_gateway_compat.jinja
 out/*
 outs/
 .torch_extensions/
