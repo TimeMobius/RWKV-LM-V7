@@ -9,6 +9,8 @@
 
 首次使用 SFT，请先阅读 [环境配置](documents/README.md) 和
 [数据处理与微调教程](documents/数据处理与微调.md)，其中包含完整命令与示例数据。
+导出 28B（Qwen4 tokenizer + RWKV7）模型的数据处理与训练适配见
+[28B 蒸馏模型 SFT 指南](documents/DISTILL_28B_SFT.md)。
 
 ## 项目介绍
 让任何研究者在 15 分钟内开始预训练一个完全对齐的 RWKV v7 模型。当然不包括下载数据 :) 。
@@ -192,13 +194,15 @@ python make_data.py demo.jsonl 3 4096
 
 SFT 数据处理使用 `data/make_sft_binidx.py`，输入是每行一个样本的 JSONL。每个样本至少需要包含 `messages`，可选包含 `tools`。`messages` 遵循常见的 chat 结构：`system`、`user`、`assistant`、`tool` 等角色按对话顺序排列；`assistant.tool_calls` 会在渲染前统一整理参数格式，字符串 JSON 会被解析成结构化参数，已有 XML 参数片段会原样保留。渲染前会删除末尾连续的 `tool` 消息，裁剪后最后一条消息必须是 `assistant`，否则该样本会被跳过。中间的 `tool` 消息保留为上下文。
 
+默认模板是 `data/SFT/sample/chat_template_gateway_compat.jinja`：它会把导出的 `reasoning` 字段适配到 `reasoning_content`，并在原始位置渲染中间的 `system` 消息。两种思考字段同时存在且 `reasoning` 非空时，优先使用 `reasoning`。要使用原有渲染行为，请显式传入 `--chat-template data/SFT/sample/chat_template.jinja`。
+
 示例命令：
 
 ```bash
 python data/make_sft_binidx.py data/sft_part_000.jsonl data/sft_part_001.jsonl \
   --out-prefix data/sft_train \
   --vocab rwkv_vocab_v20260603.txt \
-  --chat-template data/SFT/sample/chat_template.jinja \
+  --chat-template data/SFT/sample/chat_template_gateway_compat.jinja \
   --ctx-len 4096 \
   --pack \
   --num-workers 8 \
@@ -279,7 +283,7 @@ python data/make_sft_binidx.py /mnt/data/Datas/SFT_RWKV7_13B/sharded_cleaned \
 1. 读取一个或多个 UTF-8 JSONL，过滤空行，并记录每条样本来自哪个文件和行号，便于定位坏 JSON。
 2. 如果输入里有文件夹，就递归展开为所有层级的 `*.jsonl` 文件并排序。
 3. 按 `--n-epoch` 重复源样本。这是写 binidx 前的离线重复：`--n-epoch 3` 表示每条源样本会被写入产物 3 次，确实会让输出数据重复 3 份。默认值是 `--n-epoch 1`，所以不想重复数据时不用传这个参数。默认每一份重复都会按 `--seed` 做确定性打乱；使用 `--no-shuffle` 时，每一份都保持输入顺序。
-4. 加载权威 chat template：`data/SFT/sample/chat_template.jinja`。根目录模板不是 SFT 数据处理入口，避免误用。
+4. 加载指定的 chat template；默认是 `data/SFT/sample/chat_template_gateway_compat.jinja`。根目录模板不是 SFT 数据处理入口，避免误用。
 5. 对每条样本先规范化工具调用参数，再用同一个 Jinja template 渲染两次：一次渲染到最后一轮 assistant 之前，用来确定条件上下文边界；一次渲染完整样本，用来得到真正写入训练集的文本。
 6. 最后一轮 assistant 会被规范化为始终包含 think 标签。如果原始内容已有 think 结束标签，就保留原始 think；如果没有，就在最终回复前补一个空 think 块。历史 assistant、系统、用户、工具返回都只作为上下文。
 7. loss mask 从“最后一轮 assistant 的可训练后缀”推导：assistant 内容边界之前全部为 `0`。样本里真实存在的 think 内容参与训练；无 thinking 样本自动补出的空 think 块只作为格式上下文，仍然是 `0`；可见回复、最终工具调用、assistant 结束段和真实样本结束段为 `1`。
@@ -298,7 +302,7 @@ python scripts/fill_sft_mask.py /mnt/data/Datasets/SFT_RWKV7_13B/results/SFT_RWK
 
 参数含义：
 
-- `--chat-template`：SFT 渲染模板路径，默认 `data/SFT/sample/chat_template.jinja`。
+- `--chat-template`：SFT 渲染模板路径，默认 `data/SFT/sample/chat_template_gateway_compat.jinja`；传入 `data/SFT/sample/chat_template.jinja` 可使用原有渲染行为。
 - `--vocab`：tokenizer vocab，默认 `rwkv_vocab_v20260603.txt`。
 - `--out-prefix` / `--output-prefix`：输出 binidx 的命名前缀，四个输出文件都由这个前缀派生。
 - `--n-epoch`：离线重复数据次数，默认 `1`；大于 `1` 会让样本在产物中重复出现。
@@ -325,7 +329,7 @@ python scripts/fill_sft_mask.py /mnt/data/Datasets/SFT_RWKV7_13B/results/SFT_RWK
 
 在 SFT 模式下，`--epoch_steps` 和 `--epoch_count` 由用户直接控制。`epoch_steps` 表示每个 epoch 多少个 optimizer step，`epoch_count` 表示总共训练多少个 epoch。这个语义不同于预训练 `binidx`，预训练仍保留原来的 magic-prime 调度。
 
-如果想完整跑一遍 SFT binidx 数据，可以设置 `--sft_one_pass 1`。训练脚本会只读取 `DATA_FILE.idx` 的 document 数，自动计算 `epoch_steps = ceil(num_documents / effective_bsz)`，并把 `epoch_count` 设为 `1`；其中 `effective_bsz = num_nodes * devices * micro_bsz * accumulate_grad_batches`。向上取整后如果样本数不足一个完整 step，dataset 会按原有确定性顺序从开头 wrap，启动日志会打印重复的尾部样本数。
+如果想完整跑一遍 SFT binidx 数据，可以设置 `--sft_one_pass 1`。训练脚本会只读取 `DATA_FILE.idx` 的 document 数，自动计算 `epoch_steps = ceil(num_documents / effective_bsz)`，并把 `epoch_count` 设为 `1`；其中 `effective_bsz = (num_nodes * devices / sp_size) * micro_bsz * accumulate_grad_batches`，是每个 optimizer step 的**独立文档数**（`sp_size` 默认 1）。序列并行时同一 SP 组内的 rank 共享同一篇文档、只取不同 token 切片，不能把它们算成独立样本。向上取整后如果样本数不足一个完整 step，dataset 会按原有确定性顺序从开头 wrap，启动日志会打印重复的尾部样本数。
 
 手动指定训练长度时，直接写 `--epoch_steps` 和 `--epoch_count`：
 
@@ -399,7 +403,7 @@ python train.py \
   --grad_cp 1
 ```
 
-这个通用示例里，`--accelerator gpu` 表示用 CUDA GPU 训练，`--devices 1` 表示当前节点使用 1 张 GPU。如果要在单节点做多卡 DeepSpeed，把 `--devices` 改成 GPU 数量，比如 `--devices 8`；当 `strategy` 包含 `deepspeed`、`num_nodes=1` 且 `devices > 1` 时，`train.py` 会自动用 `torchrun` 重启多卡进程。SFT 调度里，`real_bsz = num_nodes * devices * micro_bsz` 表示每次 forward 的全局样本数，`effective_bsz = real_bsz * accumulate_grad_batches` 表示每个 optimizer step 消耗的样本数。这里故意不写 `--my_exit_tokens`，因为 SFT 由 `--epoch_count` 或 `--sft_one_pass` 控制停止；`my_exit_tokens` 是预训练 token-limit 调度的一部分。`--lr_wsd_decay_iters 0` 表示关闭 SFT 专用末段衰减，warmup 后保持 `lr_init`；如果设为正数，例如 `--lr_wsd_decay_iters 1000 --lr_wsd_decay_style cosine`，训练最后 1000 个 optimizer step 会按 cosine 从 `lr_init` 衰减到 `lr_final`。`lr_wsd_decay_style` 支持 `none`、`linear`、`cosine`。
+这个通用示例里，`--accelerator gpu` 表示用 CUDA GPU 训练，`--devices 1` 表示当前节点使用 1 张 GPU。如果要在单节点做多卡 DeepSpeed，把 `--devices` 改成 GPU 数量，比如 `--devices 8`；当 `strategy` 包含 `deepspeed`、`num_nodes=1` 且 `devices > 1` 时，`train.py` 会自动用 `torchrun` 重启多卡进程。SFT 调度里，`real_bsz = num_nodes * devices * micro_bsz` 是所有 rank 的 micro-batch 计数；数据和 epoch 调度使用独立文档数，即每 micro-batch `(num_nodes * devices / sp_size) * micro_bsz`（`sp_size=1` 时等于 `real_bsz`），`effective_bsz = (num_nodes * devices / sp_size) * micro_bsz * accumulate_grad_batches` 是每个 optimizer step 消耗的独立文档数。梯度归约仍覆盖全部 rank（包括 SP rank）。这里故意不写 `--my_exit_tokens`，因为 SFT 由 `--epoch_count` 或 `--sft_one_pass` 控制停止；`my_exit_tokens` 是预训练 token-limit 调度的一部分。`--lr_wsd_decay_iters 0` 表示关闭 SFT 专用末段衰减，warmup 后保持 `lr_init`；如果设为正数，例如 `--lr_wsd_decay_iters 1000 --lr_wsd_decay_style cosine`，训练最后 1000 个 optimizer step 会按 cosine 从 `lr_init` 衰减到 `lr_final`。`lr_wsd_decay_style` 支持 `none`、`linear`、`cosine`。
 
 训练阶段的 SFT document shuffle 默认关闭。需要打乱时设置 `--sft_train_shuffle 1 --sft_train_shuffle_seed 1234`，它会在 `MyDataset` 内部对每个 epoch 的 train sample offset 应用该 epoch 固定的确定性 permutation；这样仍保留原来的多 rank / 梯度累计采样流和断点续训 offset。启用 tail eval 时，train/eval split 也会先按 seed 对全量 document 做固定 permutation 再切分，所以 held-out eval 固定但不再只是原始数据最后一段。如果用 `scripts/probe_sft_binidx_steps.py` 检查已开启 shuffle 的训练 step，也要传相同的 `--sft-train-shuffle 1 --sft-train-shuffle-seed 1234`，否则 probe 报出的 doc index 会按未打乱顺序解释。
 
@@ -714,7 +718,7 @@ bash run_13b_sft_zero3_offload.sh
 - `DATA_FILE`：SFT binidx 前缀，不带 `.bin` 或 `.idx`。脚本会检查 `DATA_FILE.bin`、`DATA_FILE.idx`、`DATA_FILE.mask.bin`、`DATA_FILE.mask.idx`。
 - `CTX_LEN`：训练上下文长度，需要和预处理 `--ctx-len` 一致；预处理产物里的 document 应该是 `CTX_LEN + 1` 个 token。
 - `N_NODE`、`GPU_PER_NODE`、`MICRO_BSZ`：决定每次 forward 的真实全局 batch size：`real_bsz = N_NODE * GPU_PER_NODE * MICRO_BSZ`。
-- `ACCUMULATE_GRAD_BATCHES`：梯度累计步数。SFT 常用它在 `MICRO_BSZ=1` 的情况下提高有效 batch；有效 batch 为 `effective_bsz = real_bsz * ACCUMULATE_GRAD_BATCHES`。
+- `ACCUMULATE_GRAD_BATCHES`：梯度累计步数。SFT 常用它在 `MICRO_BSZ=1` 的情况下提高有效 batch；有效 batch 为 `effective_bsz = (num_nodes * devices / SP_SIZE) * MICRO_BSZ * ACCUMULATE_GRAD_BATCHES`，表示每个 optimizer step 的独立文档数（SP 组内共享文档）。
 - `EPOCH_STEPS`：每个 SFT epoch 的 optimizer step 数。完整跑一遍建议用 `ceil(num_sft_documents / effective_bsz)`。
 - `EPOCH_COUNT`：跑几遍 SFT 数据。想跑 `N` 遍时，`EPOCH_STEPS` 按一遍数据计算，`EPOCH_COUNT=N`。
 - `SFT_ONE_PASS`：设为 `1` 时，脚本仍会传入 `EPOCH_STEPS/EPOCH_COUNT` 作为整数占位值，但 `train.py` 会自动读取 `DATA_FILE.idx` 的 document 数并覆盖为 `ceil(num_documents / effective_bsz)` 和 `epoch_count=1`，适合只想完整跑一遍数据的场景。直接调用 `train.py` 时可以省略 `--epoch_steps/--epoch_count`；通过这个脚本调用时不用管它们的默认值。

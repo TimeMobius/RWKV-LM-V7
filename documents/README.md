@@ -1,6 +1,6 @@
 # RWKV-LM-V7 环境配置
 
-先完成本文的环境配置，再按 [数据处理与微调教程](./数据处理与微调.md) 操作。教程包含示例数据、预处理、2.9B/13.3B 微调、评估、续训和导出命令。所有命令在 **Bash、仓库根目录** 执行；`documents` 就是本仓库使用的目录名。
+先完成本文的环境配置，再按 [数据处理与微调教程](./数据处理与微调.md) 操作。教程包含示例数据、预处理、2.9B/13.3B 微调、评估、续训和导出命令。要确认哪些对话会被保留、裁剪或跳过，可查阅 [SFT 数据构建规则与示例](./SFT数据构建规则.md)。所有命令在 **Bash、仓库根目录** 执行；`documents` 就是本仓库使用的目录名。
 
 ## 1. 这份依赖基于什么环境
 
@@ -20,7 +20,7 @@
 
 
 
-[`requirements.txt`](./requirements.txt) 固定了本仓库数据处理、训练、导出、参考推理及 CPU 测试所需的 71 个直接和间接依赖，版本来自实机环境。未把环境里无关的 `datasets`、`transformers`、`rwkv-fla`、`torchvision`、`torchaudio` 等一并塞入；当前主训练路径使用仓库自带的 tokenizer 和 CUDA 扩展。
+[`requirements.txt`](./requirements.txt) 固定了本仓库数据处理、训练、导出、参考推理及 CPU 测试所需的 71 个直接和间接依赖，版本来自实机环境。未把环境里无关的 `datasets`、`transformers`、`rwkv-fla`、`torchvision`、`torchaudio` 等一并塞入；当前主训练路径使用仓库自带的 tokenizer 和 CUDA 扩展。启用 Qwen4 28B 的 `--distill` 路径时，还需安装模型目录 `requirements-tokenizer.txt` 中的 `transformers`、`tokenizers`（以及已列出的 `jinja2`）。
 
 [`environment.yml`](./environment.yml) 提供 Python 和编译工具层，**不含本机绝对路径，也不自动安装 pip 依赖**。根目录旧 `environment.yml` 是另一份环境快照，含本机 `prefix`；本教程统一使用 `documents/` 内的文件。
 

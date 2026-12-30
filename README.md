@@ -8,6 +8,8 @@
 
 For SFT setup and complete commands, see [environment setup](documents/README.md)
 and the [data preparation and fine-tuning guide](documents/数据处理与微调.md).
+For the exported 28B Qwen4-tokenizer RWKV7 model (`--distill`), see the
+[28B distill SFT guide](documents/DISTILL_28B_SFT.md).
 
 ## Project Introduction
 
@@ -466,13 +468,15 @@ The final binidx will be like (here "/" means end_of_doc, which is actually toke
 
 SFT preprocessing uses `data/make_sft_binidx.py`. The input is one JSON object per line. Each object should contain `messages`, and may optionally contain `tools`. `messages` follows a chat-style structure with roles such as `system`, `user`, `assistant`, and `tool`. Assistant tool-call arguments are normalized before rendering: JSON strings are parsed into structured arguments, while existing XML-style parameter fragments are preserved. The trainable target is the final assistant message. If a sample ends with one or more `tool` messages, those trailing tool results are trimmed before rendering, so the preceding assistant tool call can still be trained but external tool output is not included in the loss. Tool messages in the middle of a conversation are kept as non-trainable context for a later assistant reply. After trailing tool messages are trimmed, the final message must be an assistant; records ending in another role are skipped.
 
+The default template is `data/SFT/sample/chat_template_gateway_compat.jinja`. It supports gateway exports that store assistant reasoning in `reasoning` and renders later `system` messages in their original positions. When both reasoning fields are present and `reasoning` is non-empty, `reasoning` takes precedence. To retain the original rendering behavior, pass `--chat-template data/SFT/sample/chat_template.jinja`.
+
 Example:
 
 ```bash
 python data/make_sft_binidx.py data/sft_part_000.jsonl data/sft_part_001.jsonl \
   --out-prefix data/sft_train \
   --vocab rwkv_vocab_v20260603.txt \
-  --chat-template data/SFT/sample/chat_template.jinja \
+  --chat-template data/SFT/sample/chat_template_gateway_compat.jinja \
   --ctx-len 4096 \
   --pack \
   --num-workers 8 \
@@ -553,7 +557,7 @@ The high-level flow is:
 1. Read one or more UTF-8 JSONL files, skip empty lines, and keep source path plus line number for error reporting.
 2. Expand directory inputs recursively to all sorted `*.jsonl` files.
 3. Repeat the source samples by `--n-epoch`. This is offline duplication before writing the dataset: `--n-epoch 3` writes each source sample three times into the produced binidx. The default is `--n-epoch 1`, so samples are not duplicated unless you explicitly raise it. By default each repeated pass is deterministically shuffled with `--seed`; `--no-shuffle` keeps input order for every pass.
-4. Load the authoritative SFT chat template from `data/SFT/sample/chat_template.jinja`. The root template is not used by this preprocessing path.
+4. Load the selected SFT chat template; the default is `data/SFT/sample/chat_template_gateway_compat.jinja`. The root template is not used by this preprocessing path.
 5. Normalize tool-call arguments, then render each sample twice with the same Jinja template: one prefix render up to the final assistant turn for the context boundary, and one full render for the actual training text.
 6. Normalize the final assistant turn so it always contains think tags. Existing think content is preserved; missing think content receives an empty think block before the visible reply. Historical assistant turns, system text, user text, and tool outputs are context only.
 7. Derive the loss mask from the final assistant trainable suffix: everything before the final assistant content boundary is `0`. Real think content that comes from the sample is trainable, but the automatically added empty think block for no-think samples is context only and remains `0`; the visible reply, final tool calls, assistant ending segment, and real sample ending segment are `1`.
@@ -572,7 +576,7 @@ Then either rename or copy the generated `*.all_train.mask.bin/.idx` to `DATA_FI
 
 Main parameters:
 
-- `--chat-template`: SFT render template path. Defaults to `data/SFT/sample/chat_template.jinja`.
+- `--chat-template`: SFT render template path. Defaults to `data/SFT/sample/chat_template_gateway_compat.jinja`; choose `data/SFT/sample/chat_template.jinja` for legacy rendering.
 - `--vocab`: tokenizer vocab. Defaults to `rwkv_vocab_v20260603.txt`.
 - `--out-prefix` / `--output-prefix`: output binidx prefix. The four output files are derived from this prefix.
 - `--n-epoch`: offline data repetition count. The default is `1`; values greater than `1` duplicate samples in the produced dataset.
@@ -599,7 +603,7 @@ Use `--data_type sft_binidx` when training on the SFT preprocessing output. `--d
 
 For SFT, `--epoch_steps` and `--epoch_count` are user-controlled. `epoch_steps` is the number of optimizer steps per epoch, and `epoch_count` is the number of epochs to run. This is different from pretraining `binidx`, where `train.py` keeps the historical magic-prime schedule.
 
-To run exactly one full pass over the SFT binidx dataset, set `--sft_one_pass 1`. The trainer reads only `DATA_FILE.idx` to count documents, computes `epoch_steps = ceil(num_documents / effective_bsz)`, and sets `epoch_count=1`; `effective_bsz = num_nodes * devices * micro_bsz * accumulate_grad_batches`. If the rounded-up final step needs extra samples, the dataset wraps deterministically from the beginning, and the startup log reports the repeated tail sample count.
+To run exactly one full pass over the SFT binidx dataset, set `--sft_one_pass 1`. The trainer reads only `DATA_FILE.idx` to count documents, computes `epoch_steps = ceil(num_documents / effective_bsz)`, and sets `epoch_count=1`. Here `effective_bsz` counts independent documents per optimizer step: `(num_nodes * devices / sp_size) * micro_bsz * accumulate_grad_batches`, with `sp_size=1` by default. With sequence parallelism, ranks in one SP group share a document and take different token slices, so do not count them as independent samples. If the rounded-up final step needs extra samples, the dataset wraps deterministically from the beginning, and the startup log reports the repeated tail sample count.
 
 When you want to control the training length manually, pass `--epoch_steps` and `--epoch_count` directly:
 
@@ -673,7 +677,7 @@ python train.py \
   --grad_cp 1
 ```
 
-In this generic example, `--accelerator gpu` tells Lightning to train on CUDA GPUs, and `--devices 1` means one GPU in the current node. For multi-GPU DeepSpeed on one node, set `--devices` to the GPU count, for example `--devices 8`; `train.py` will automatically relaunch itself with `torchrun` when `strategy` contains `deepspeed`, `num_nodes=1`, and `devices > 1`. In SFT scheduling, `real_bsz = num_nodes * devices * micro_bsz` is the global sample count per forward pass, and `effective_bsz = real_bsz * accumulate_grad_batches` is the sample count consumed by each optimizer step. `--my_exit_tokens` is intentionally omitted for SFT because SFT stops by `--epoch_count` or `--sft_one_pass`; `my_exit_tokens` is part of the pretraining token-limit schedule. `--lr_wsd_decay_iters 0` disables the SFT-specific final decay, so LR stays at `lr_init` after warmup. Set a positive value, for example `--lr_wsd_decay_iters 1000 --lr_wsd_decay_style cosine`, to decay from `lr_init` to `lr_final` over the final 1000 optimizer steps. `lr_wsd_decay_style` supports `none`, `linear`, and `cosine`.
+In this generic example, `--accelerator gpu` tells Lightning to train on CUDA GPUs, and `--devices 1` means one GPU in the current node. For multi-GPU DeepSpeed on one node, set `--devices` to the GPU count, for example `--devices 8`; `train.py` will automatically relaunch itself with `torchrun` when `strategy` contains `deepspeed`, `num_nodes=1`, and `devices > 1`. In SFT scheduling, `real_bsz = num_nodes * devices * micro_bsz` counts every rank's micro-batch; for data/dataset scheduling the number of independent documents per micro-batch is `(num_nodes * devices / sp_size) * micro_bsz` (so it equals `real_bsz` when `sp_size=1`), and `effective_bsz = (num_nodes * devices / sp_size) * micro_bsz * accumulate_grad_batches` is the number of independent documents consumed by each optimizer step. Gradient token normalization still reduces across all ranks, including SP ranks. `--my_exit_tokens` is intentionally omitted for SFT because SFT stops by `--epoch_count` or `--sft_one_pass`; `my_exit_tokens` is part of the pretraining token-limit schedule. `--lr_wsd_decay_iters 0` disables the SFT-specific final decay, so LR stays at `lr_init` after warmup. Set a positive value, for example `--lr_wsd_decay_iters 1000 --lr_wsd_decay_style cosine`, to decay from `lr_init` to `lr_final` over the final 1000 optimizer steps. `lr_wsd_decay_style` supports `none`, `linear`, and `cosine`.
 
 Training-time SFT document shuffle is optional and disabled by default. Set `--sft_train_shuffle 1 --sft_train_shuffle_seed 1234` to apply a deterministic per-epoch permutation inside `MyDataset`; within each epoch, the existing multi-rank / gradient-accumulation sample stream is mapped through that epoch's train-document permutation. When tail eval is enabled, the train/eval split is also cut from a seed-stable full-document permutation, so held-out eval is fixed but not simply the raw last documents. If you inspect a shuffled run with `scripts/probe_sft_binidx_steps.py`, pass the matching `--sft-train-shuffle 1 --sft-train-shuffle-seed 1234` so the reported doc indices match training.
 
@@ -930,7 +934,7 @@ Key parameters:
 - `DATA_FILE`: SFT binidx prefix, without `.bin` or `.idx`. The script expects `DATA_FILE.bin`, `DATA_FILE.idx`, `DATA_FILE.mask.bin`, and `DATA_FILE.mask.idx`.
 - `CTX_LEN`: training context length. It must match the preprocessing `--ctx-len`; the binidx documents should contain `CTX_LEN + 1` tokens.
 - `N_NODE`, `GPU_PER_NODE`, `MICRO_BSZ`: define the real global batch size for one forward pass: `real_bsz = N_NODE * GPU_PER_NODE * MICRO_BSZ`.
-- `ACCUMULATE_GRAD_BATCHES`: gradient accumulation steps. SFT commonly uses this to increase effective batch size when `MICRO_BSZ=1`; `effective_bsz = real_bsz * ACCUMULATE_GRAD_BATCHES`.
+- `ACCUMULATE_GRAD_BATCHES`: gradient accumulation steps. SFT commonly uses this to increase effective batch size when `MICRO_BSZ=1`; `effective_bsz = (num_nodes * devices / SP_SIZE) * MICRO_BSZ * ACCUMULATE_GRAD_BATCHES` counts independent documents per optimizer step (SP ranks share a document).
 - `EPOCH_STEPS`: optimizer steps per SFT epoch. For one full pass, use `ceil(num_sft_documents / effective_bsz)`.
 - `EPOCH_COUNT`: number of SFT passes. For `N` passes over the SFT data, keep `EPOCH_STEPS` from the one-pass formula and set `EPOCH_COUNT=N`.
 - `SFT_ONE_PASS`: set to `1` to let `train.py` read `DATA_FILE.idx` and override the schedule with `epoch_steps=ceil(num_documents / effective_bsz)` and `epoch_count=1`. This is the low-friction option when you want exactly one full pass. Direct `train.py` usage may omit `--epoch_steps/--epoch_count`; this launcher still passes integer placeholders, but you do not need to care about their defaults in one-pass mode.
